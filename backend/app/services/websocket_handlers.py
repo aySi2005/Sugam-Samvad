@@ -6,9 +6,12 @@ import secrets
 import time
 
 import numpy as np
-import torch
 from fastapi import WebSocket, WebSocketDisconnect
-from silero_vad import VADIterator
+
+try:
+    from silero_vad import VADIterator
+except ImportError:  # pragma: no cover - used on lightweight hosted deployments
+    VADIterator = None
 
 from app.services import storage
 from app.services.audio_pipeline import SAMPLE_RATE, transcribe_pcm, translate_languages
@@ -69,6 +72,36 @@ LANGUAGE_NAMES = {
 }
 
 
+class EnergyVADIterator:
+    """Small dependency-free VAD fallback for memory-constrained deployments."""
+
+    def __init__(self, _model=None, threshold=0.55, sampling_rate=SAMPLE_RATE, **_kwargs):
+        self.energy_threshold = 0.012
+        self.speech_active = False
+        self.silence_frames = 0
+        self.silence_limit = max(1, int(0.7 * sampling_rate / VAD_FRAME_SAMPLES))
+
+    def __call__(self, samples, return_seconds=False):
+        values = np.asarray(samples, dtype=np.float32)
+        rms = float(np.sqrt(np.mean(values * values))) if values.size else 0.0
+        is_speech = rms >= self.energy_threshold
+
+        if is_speech:
+            self.silence_frames = 0
+            if not self.speech_active:
+                self.speech_active = True
+                return {"start": 0}
+            return None
+
+        if self.speech_active:
+            self.silence_frames += 1
+            if self.silence_frames >= self.silence_limit:
+                self.speech_active = False
+                self.silence_frames = 0
+                return {"end": 0}
+        return None
+
+
 def build_websocket_endpoint(vad_model):
     async def websocket_endpoint(websocket: WebSocket):
         # Authentication disabled for testing - TODO: fix this
@@ -98,7 +131,8 @@ def build_websocket_endpoint(vad_model):
         valid_audio_format = True
         selected_source_language = "auto"
 
-        vad_iterator = VADIterator(
+        vad_iterator_class = VADIterator if vad_model is not None and VADIterator else EnergyVADIterator
+        vad_iterator = vad_iterator_class(
             vad_model,
             threshold=VAD_THRESHOLD,
             sampling_rate=SAMPLE_RATE,
@@ -506,9 +540,8 @@ def build_websocket_endpoint(vad_model):
                 dtype=np.int16,
             ).astype(np.float32) / 32768.0
 
-            audio_tensor = torch.from_numpy(samples)
             vad_event = vad_iterator(
-                audio_tensor,
+                samples,
                 return_seconds=False,
             )
 

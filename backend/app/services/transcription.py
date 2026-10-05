@@ -17,6 +17,10 @@ except Exception:  # pragma: no cover
 
 MODEL_NAME = os.getenv("DIPLOMAI_WHISPER_MODEL", "small")
 DEVICE = os.getenv("DIPLOMAI_DEVICE", "auto")
+ENABLE_LOCAL_ASR = os.getenv(
+    "DIPLOMAI_ENABLE_LOCAL_ASR",
+    "false" if os.getenv("RENDER") else "true",
+).lower() in {"1", "true", "yes"}
 
 
 def detect_device():
@@ -37,7 +41,7 @@ def detect_device():
 DEVICE_TYPE, COMPUTE_TYPE = detect_device()
 
 _model = None
-if WhisperModel is not None:
+if WhisperModel is not None and ENABLE_LOCAL_ASR:
     try:
         _model = WhisperModel(
             MODEL_NAME,
@@ -50,6 +54,8 @@ if WhisperModel is not None:
     except Exception as exc:  # pragma: no cover
         print(f"⚠️ Local Whisper init failed: {exc}")
         _model = None
+elif WhisperModel is not None:
+    print("ℹ️ Local Whisper disabled; using configured remote transcription fallback")
 
 _groq_client = None
 if Groq is not None:

@@ -8,7 +8,6 @@ if hasattr(sys.stderr, "reconfigure"):
 
 from fastapi import FastAPI, Header, HTTPException, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
-from silero_vad import load_silero_vad
 
 from app.services import storage
 from app.services import session_manager
@@ -41,9 +40,7 @@ app.add_middleware(
 
 storage.initialize()
 
-print("Loading Silero VAD model...")
-VAD_MODEL = load_silero_vad(onnx=True)
-print("✅ Silero VAD model loaded")
+VAD_MODEL = None
 
 
 @app.get("/")
