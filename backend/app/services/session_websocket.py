@@ -228,17 +228,17 @@ async def translate_for_session(
                 language_name,
                 source_language,
             )
-            return language_code, translated or transcript
+            return language_code, translated or ""
         except Exception as error:
             session_logger.warning(
                 "Translation failed for %s: %s",
                 language_name,
                 error,
             )
-            return language_code, transcript
+            return language_code, ""
 
     results = await asyncio.gather(*(translate_one(code) for code in target_codes))
-    return {language: text for language, text in results if language and text}
+    return {language: text for language, text in results if language}
 
 
 async def handle_session_websocket(
@@ -312,13 +312,37 @@ async def handle_session_websocket(
                     source_language,
                     session_id,
                 )
-                translations = connection_manager.normalize_translations(translations)
+                translations = {
+                    language: text
+                    for language, text in connection_manager.normalize_translations(translations).items()
+                    if text
+                }
 
                 speaker_lang = connection_manager.canonical_language(
                     participant_info.get("language", "en")
                 )
                 if speaker_lang and speaker_lang not in translations and transcript:
                     translations[speaker_lang] = transcript
+
+                target_languages = {
+                    connection_manager.canonical_language(participant.get("language", ""))
+                    for participant in connection_manager.get_session_participants(session_id)
+                }
+                for target_language in target_languages - translations.keys():
+                    await connection_manager.send_to_participant_language(
+                        session_id,
+                        target_language,
+                        {
+                            "type": "translation_unavailable",
+                            "targetLanguage": target_language,
+                            "originalTranscript": transcript,
+                            "from": {
+                                "participantId": participant_id,
+                                "participantName": participant_info["name"],
+                            },
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                        },
+                    )
 
                 # Save to database
                 interpretation_id = storage.save_interpretation(

@@ -130,6 +130,65 @@ def test_translate_for_session_uses_active_target_languages(monkeypatch):
     assert translated_targets == ["Hindi"]
 
 
+def test_failed_translation_does_not_send_original_as_target_language(monkeypatch):
+    manager = session_websocket.SessionConnectionManager()
+    monkeypatch.setattr(session_websocket, "connection_manager", manager)
+    monkeypatch.setattr(
+        session_websocket.storage,
+        "get_interpretation_session",
+        lambda _code: {"id": 12, "title": "Test room"},
+    )
+    monkeypatch.setattr(
+        session_websocket.storage,
+        "get_session_interpretations",
+        lambda _session_id: [],
+    )
+    monkeypatch.setattr(
+        session_websocket.storage,
+        "get_session_participants",
+        lambda _session_id: [
+            {"id": 1, "participantLanguage": "en"},
+            {"id": 2, "participantLanguage": "hi"},
+        ],
+    )
+    monkeypatch.setattr(
+        session_websocket.storage,
+        "save_interpretation",
+        lambda **_kwargs: 38,
+    )
+
+    async def unavailable_translation(_text, source_language, _session_id):
+        return {source_language: "Original English text", "hi": ""}
+
+    monkeypatch.setattr(session_websocket, "translate_for_session", unavailable_translation)
+    sender = FakeWebSocket(
+        {
+            "type": "interpretation",
+            "transcript": "Original English text",
+            "sourceLanguage": "en",
+        }
+    )
+    receiver = FakeWebSocket()
+
+    async def run_session():
+        await manager.connect(12, 2, receiver, {"id": 2, "name": "Receiver", "language": "hi"})
+        await session_websocket.handle_session_websocket(
+            websocket=sender,
+            session_code="SS-TEST12",
+            participant_id=1,
+            participant_info={"id": 1, "name": "Sender", "language": "en"},
+            vad_model=None,
+        )
+
+    asyncio.run(run_session())
+
+    received = [message for message in receiver.sent if message.get("type") == "interpretation_received"]
+    unavailable = [message for message in receiver.sent if message.get("type") == "translation_unavailable"]
+    assert received == []
+    assert len(unavailable) == 1
+    assert unavailable[0]["targetLanguage"] == "hi"
+
+
 def test_stale_socket_cleanup_does_not_remove_replacement():
     manager = session_websocket.SessionConnectionManager()
     old_socket = FakeWebSocket()

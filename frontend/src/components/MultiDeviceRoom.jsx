@@ -192,6 +192,16 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
               if (data.activeParticipants) {
                 setParticipants(data.activeParticipants);
               }
+            } else if (data.type === "translation_unavailable") {
+              const targetName = LANGUAGE_META[data.targetLanguage]?.name || data.targetLanguage;
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: `translation-unavailable-${Date.now()}`,
+                  isNotice: true,
+                  text: `Translation to ${targetName} is unavailable. The original text was not shown as a translation.`,
+                },
+              ]);
             } else if (data.type === "interpretation_received") {
               const isFromMe = data.from?.participantId === participant.id;
               const newMsg = {
@@ -533,6 +543,16 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
           position: relative;
           box-shadow: 0 2px 6px rgba(0,0,0,0.04);
         }
+        .translation-unavailable {
+          align-self: center;
+          max-width: 90%;
+          padding: 8px 12px;
+          border: 1px solid #f1d49b;
+          border-radius: 6px;
+          background: #fffaf0;
+          color: #805b16;
+          font-size: 12px;
+        }
         .message-bubble.incoming {
           align-self: flex-start;
           background: white;
@@ -835,6 +855,14 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
               </div>
             ) : (
               messages.map((msg) => {
+                if (msg.isNotice) {
+                  return (
+                    <div className="translation-unavailable" key={msg.id} role="status">
+                      {msg.text}
+                    </div>
+                  );
+                }
+
                 const sMeta = LANGUAGE_META[msg.sourceLang] || LANGUAGE_META.en;
                 const isSpeaking = speakingId === msg.id;
                 return (

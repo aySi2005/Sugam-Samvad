@@ -1,4 +1,7 @@
 import sys
+import time
+
+from deep_translator import GoogleTranslator, MyMemoryTranslator
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -69,9 +72,11 @@ def translate_text(
     if not text or not text.strip():
         return ""
 
-    # Resolve target language name -> code
+    code_to_name = {value: key for key, value in LANGUAGE_CODES.items()}
+    code_to_name["he"] = "Hebrew"
+
+    # Resolve language names and codes to provider-specific values.
     target_name = target_language.strip()
-    code_to_name = {v: k for k, v in LANGUAGE_CODES.items()}
     if target_name in code_to_name:
         target_name = code_to_name[target_name]
 
@@ -79,36 +84,75 @@ def translate_text(
         print(f"❌ Unknown target language: {target_language!r}")
         return text
 
-    target_code = LANGUAGE_CODES[target_name]
+    source_code = (source_language or "auto").strip().lower()
+    source_name = code_to_name.get(source_code)
+    if source_code == "auto":
+        source_name = _detect_source_language(text)
+    elif source_name is None:
+        source_name = next(
+            (
+                name
+                for name in LANGUAGE_CODES
+                if name.lower() == source_code
+            ),
+            source_language.strip(),
+        )
 
-    # Same language — no translation needed
-    src = source_language if source_language != "auto" else "auto"
-    if src != "auto" and src == target_code:
+    target_code = LANGUAGE_CODES[target_name]
+    source_name = source_name.strip().title()
+    if source_name == target_name:
         return text
 
+    google_source = LANGUAGE_CODES.get(source_name, "auto")
+    if source_code == "auto":
+        google_source = "auto"
+
+    for attempt in range(3):
+        try:
+            translated = GoogleTranslator(
+                source=google_source,
+                target=target_code,
+            ).translate(text)
+            if translated:
+                translated = translated.strip()
+                if translated != text.strip():
+                    print(f"✅ Translated ({google_source} → {target_name}): {translated[:60]}...")
+                    return translated
+                break
+        except Exception as error:
+            if "too many requests" not in str(error).lower() and "429" not in str(error):
+                print(f"⚠️ Google translation failed ({target_name}): {error}")
+                break
+
+            wait = 2 ** attempt
+            print(f"⏳ Google rate limited; retrying in {wait}s ({target_name})...")
+            time.sleep(wait)
+
     try:
-        from deep_translator import GoogleTranslator
-        import time
+        translated = MyMemoryTranslator(
+            source=source_name.lower(),
+            target=target_name.lower(),
+        ).translate(text)
+        if translated and translated.strip() != text.strip():
+            print(f"✅ Translated with MyMemory ({source_name} → {target_name})")
+            return translated.strip()
+    except Exception as error:
+        print(f"⚠️ MyMemory translation failed ({target_name}): {error}")
 
-        for attempt in range(3):
-            try:
-                translator = GoogleTranslator(source=src, target=target_code)
-                translated = translator.translate(text)
-                if translated:
-                    print(f"✅ Translated ({src} → {target_name}): {translated[:60]}...")
-                    return translated.strip()
-            except Exception as e:
-                err = str(e)
-                if "too many requests" in err.lower() or "429" in err:
-                    wait = 2 ** attempt  # 1s, 2s, 4s
-                    print(f"⏳ Rate limited, retrying in {wait}s ({target_name})...")
-                    time.sleep(wait)
-                else:
-                    print(f"⚠️  Translate failed ({target_name}): {e}")
-                    break  # Non-rate-limit error — don't retry
+    return ""
 
-    except ImportError:
-        print("⚠️  deep_translator not installed")
 
-    # Fallback: return original text so the participant still sees something
-    return text
+def _detect_source_language(text: str) -> str:
+    for character in text:
+        codepoint = ord(character)
+        if 0x0900 <= codepoint <= 0x097F:
+            return "hindi"
+        if 0x0600 <= codepoint <= 0x06FF:
+            return "arabic"
+        if 0x0590 <= codepoint <= 0x05FF:
+            return "hebrew"
+        if 0x3040 <= codepoint <= 0x30FF or 0x4E00 <= codepoint <= 0x9FFF:
+            return "japanese"
+        if 0x0400 <= codepoint <= 0x052F:
+            return "russian"
+    return "english"
