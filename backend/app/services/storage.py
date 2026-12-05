@@ -93,6 +93,7 @@ def initialize() -> None:
                 full_transcript TEXT NOT NULL,
                 segments TEXT NOT NULL,
                 duration_seconds INTEGER,
+                pdf_data BLOB,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY(user_id) REFERENCES users(id),
@@ -112,6 +113,13 @@ def initialize() -> None:
 
         if "user_id" not in session_columns:
             connection.execute("ALTER TABLE sessions ADD COLUMN user_id INTEGER")
+
+        meeting_columns = [
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(meeting_transcripts)")
+        ]
+        if "pdf_data" not in meeting_columns:
+            connection.execute("ALTER TABLE meeting_transcripts ADD COLUMN pdf_data BLOB")
 
     _ensure_default_admin()
 
@@ -156,24 +164,124 @@ def create_session(source_language: str, target_languages: list[str], user_id: i
         return int(cursor.lastrowid)
 
 
-def save_segment(session_id: int, transcript: str, translations: list[dict]) -> None:
+def save_segment(session_id: int, transcript: str, translations: dict[str, str]) -> int:
     with _connect() as connection:
-        connection.execute(
+        cursor = connection.execute(
             "INSERT INTO segments (session_id, transcript, translations, created_at) VALUES (?, ?, ?, ?)",
             (session_id, transcript, json.dumps(translations, ensure_ascii=False), datetime.now(timezone.utc).isoformat()),
         )
+        return int(cursor.lastrowid)
+
+
+def update_segment_translations(segment_id: int, translations: dict[str, str]) -> None:
+    with _connect() as connection:
+        connection.execute(
+            "UPDATE segments SET translations = ? WHERE id = ?",
+            (json.dumps(translations, ensure_ascii=False), segment_id),
+        )
+
+
+def save_meeting_transcript(
+    user_id: int,
+    session_id: int,
+    title: str,
+    source_language: str,
+    target_languages: list[str],
+    segments: list[dict],
+    duration_seconds: int,
+    pdf_data: bytes | None,
+) -> int:
+    full_transcript = "\n\n".join(
+        segment["transcript"]
+        for segment in segments
+        if segment.get("transcript")
+    )
+    serialized_segments = json.dumps(segments, ensure_ascii=False)
+    serialized_languages = json.dumps(target_languages, ensure_ascii=False)
+    now = datetime.now(timezone.utc).isoformat()
+
+    with _connect() as connection:
+        existing = connection.execute(
+            "SELECT id FROM meeting_transcripts WHERE session_id = ? AND user_id = ? ORDER BY id DESC LIMIT 1",
+            (session_id, user_id),
+        ).fetchone()
+
+        if existing is not None:
+            connection.execute(
+                """UPDATE meeting_transcripts
+                   SET title = ?, source_language = ?, target_languages = ?,
+                       full_transcript = ?, segments = ?, duration_seconds = ?,
+                       pdf_data = ?, updated_at = ?
+                   WHERE id = ?""",
+                (
+                    title,
+                    source_language,
+                    serialized_languages,
+                    full_transcript,
+                    serialized_segments,
+                    duration_seconds,
+                    pdf_data,
+                    now,
+                    existing["id"],
+                ),
+            )
+            return int(existing["id"])
+
+        cursor = connection.execute(
+            """INSERT INTO meeting_transcripts
+               (user_id, session_id, title, source_language, target_languages,
+                full_transcript, segments, duration_seconds, pdf_data, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                user_id,
+                session_id,
+                title,
+                source_language,
+                serialized_languages,
+                full_transcript,
+                serialized_segments,
+                duration_seconds,
+                pdf_data,
+                now,
+                now,
+            ),
+        )
+        return int(cursor.lastrowid)
+
+
+def get_meeting_transcript_pdf(session_id: int, user_id: int) -> bytes | None:
+    with _connect() as connection:
+        row = connection.execute(
+            """SELECT pdf_data FROM meeting_transcripts
+               WHERE session_id = ? AND user_id = ?
+               ORDER BY id DESC LIMIT 1""",
+            (session_id, user_id),
+        ).fetchone()
+
+    if row is None or row["pdf_data"] is None:
+        return None
+    return bytes(row["pdf_data"])
 
 
 def get_sessions_by_user(user_id: int) -> list[dict]:
     with _connect() as connection:
         rows = connection.execute(
-            "SELECT * FROM sessions WHERE user_id = ? ORDER BY id DESC",
+            """SELECT sessions.*,
+                      (SELECT id FROM meeting_transcripts
+                                             WHERE session_id = sessions.id AND user_id = sessions.user_id
+                                                 AND pdf_data IS NOT NULL
+                       ORDER BY id DESC LIMIT 1) AS meeting_transcript_id
+               FROM sessions WHERE user_id = ? ORDER BY id DESC""",
             (user_id,),
         ).fetchall()
 
     sessions = []
 
     for row in rows:
+        segment_rows = connection.execute(
+            "SELECT id, transcript, translations, created_at FROM segments WHERE session_id = ? ORDER BY id",
+            (row["id"],),
+        ).fetchall()
         sessions.append(
             {
                 "id": row["id"],
@@ -181,7 +289,17 @@ def get_sessions_by_user(user_id: int) -> list[dict]:
                 "sourceLanguage": row["source_language"],
                 "targetLanguages": json.loads(row["target_languages"]),
                 "userId": row["user_id"],
-                "segments": [],
+                "meetingTranscriptId": row["meeting_transcript_id"],
+                "pdfAvailable": row["meeting_transcript_id"] is not None,
+                "segments": [
+                    {
+                        "id": segment["id"],
+                        "transcript": segment["transcript"],
+                        "translations": json.loads(segment["translations"]),
+                        "createdAt": segment["created_at"],
+                    }
+                    for segment in segment_rows
+                ],
             }
         )
 

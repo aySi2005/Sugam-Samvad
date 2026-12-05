@@ -13,6 +13,8 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from app.services import storage
 from app.services import session_manager
+from app.services.audio_pipeline import LANGUAGE_NAMES
+from app.services.translation import translate_text
 
 logging.basicConfig(
     level=logging.INFO,
@@ -41,28 +43,37 @@ class SessionConnectionManager:
     ):
         """Register a new participant connection."""
         await websocket.accept()
-        
-        if session_id not in self.active_connections:
-            self.active_connections[session_id] = {}
-        
-        self.active_connections[session_id][participant_id] = websocket
+
+        session_connections = self.active_connections.setdefault(session_id, {})
+        previous_socket = session_connections.get(participant_id)
+        session_connections[participant_id] = websocket
         self.participant_map[participant_id] = (session_id, participant_info)
+
+        if previous_socket is not None and previous_socket is not websocket:
+            try:
+                await previous_socket.close(code=1012, reason="Participant reconnected")
+            except Exception:
+                pass
         
         session_logger.info(
             f"Participant {participant_info['name']} ({participant_info['language']}) "
             f"connected to session {session_id}"
         )
     
-    def disconnect(self, participant_id: int):
+    def disconnect(self, participant_id: int, websocket: WebSocket | None = None) -> bool:
         """Unregister a participant connection."""
         if participant_id in self.participant_map:
             session_id, participant_info = self.participant_map[participant_id]
+            session_connections = self.active_connections.get(session_id, {})
+
+            if websocket is not None and session_connections.get(participant_id) is not websocket:
+                return False
             
-            if session_id in self.active_connections:
-                del self.active_connections[session_id][participant_id]
+            if participant_id in session_connections:
+                del session_connections[participant_id]
                 
                 # Clean up empty session
-                if not self.active_connections[session_id]:
+                if not session_connections:
                     del self.active_connections[session_id]
             
             del self.participant_map[participant_id]
@@ -70,6 +81,9 @@ class SessionConnectionManager:
             session_logger.info(
                 f"Participant {participant_info['name']} disconnected from session {session_id}"
             )
+            return True
+
+        return False
     
     async def broadcast_to_session(
         self,
@@ -114,12 +128,31 @@ class SessionConnectionManager:
     }
 
     @classmethod
+    def canonical_language(cls, language: str) -> str:
+        normalized = (language or "").strip().lower()
+        if len(normalized) == 2 or normalized == "auto":
+            return normalized
+        return cls.LANGUAGE_CODE_NAME_MAP.get(normalized, normalized)
+
+    @classmethod
+    def normalize_translations(cls, translations: dict) -> dict:
+        normalized = {}
+        for language, text in translations.items():
+            language_key = str(language).strip().lower()
+            if not language_key:
+                continue
+
+            language_code = cls.canonical_language(language_key)
+            if language_code not in normalized or language_key == language_code:
+                normalized[language_code] = text
+
+        return normalized
+
+    @classmethod
     def languages_match(cls, lang1: str, lang2: str) -> bool:
-        l1 = (lang1 or "").strip().lower()
-        l2 = (lang2 or "").strip().lower()
-        if l1 == l2:
-            return True
-        return cls.LANGUAGE_CODE_NAME_MAP.get(l1) == l2 or cls.LANGUAGE_CODE_NAME_MAP.get(l2) == l1
+        language1 = cls.canonical_language(lang1)
+        language2 = cls.canonical_language(lang2)
+        return bool(language1 and language2 and language1 == language2)
 
     async def send_to_participant_language(
         self,
@@ -165,6 +198,47 @@ class SessionConnectionManager:
 
 # Global instance
 connection_manager = SessionConnectionManager()
+
+
+async def translate_for_session(
+    transcript: str,
+    source_language: str,
+    session_id: int,
+) -> dict[str, str]:
+    if not transcript:
+        return {}
+
+    target_codes = {
+        connection_manager.canonical_language(participant.get("language", ""))
+        for participant in connection_manager.get_session_participants(session_id)
+    }
+    source_code = connection_manager.canonical_language(source_language)
+
+    async def translate_one(language_code: str):
+        language_name = LANGUAGE_NAMES.get(language_code)
+        if not language_name:
+            return language_code, ""
+        if language_code == source_code:
+            return language_code, transcript
+
+        try:
+            translated = await asyncio.to_thread(
+                translate_text,
+                transcript,
+                language_name,
+                source_language,
+            )
+            return language_code, translated or transcript
+        except Exception as error:
+            session_logger.warning(
+                "Translation failed for %s: %s",
+                language_name,
+                error,
+            )
+            return language_code, transcript
+
+    results = await asyncio.gather(*(translate_one(code) for code in target_codes))
+    return {language: text for language, text in results if language and text}
 
 
 async def handle_session_websocket(
@@ -228,15 +302,22 @@ async def handle_session_websocket(
             
             # Handle different message types
             if message_type == "interpretation":
-                # Participant has spoken and we have a transcription + translations
+                # Translate centrally so every participant receives a real translation.
                 transcript = message.get("transcript", "")
-                translations = message.get("translations", {})
                 risk_analysis = message.get("risk_analysis")
                 source_language = message.get("sourceLanguage", participant_info.get("language", "auto"))
-                
-                # If speaker's own language isn't explicitly in translations, add it
-                speaker_lang = participant_info.get("language", "en")
-                if speaker_lang not in translations and transcript:
+
+                translations = await translate_for_session(
+                    transcript,
+                    source_language,
+                    session_id,
+                )
+                translations = connection_manager.normalize_translations(translations)
+
+                speaker_lang = connection_manager.canonical_language(
+                    participant_info.get("language", "en")
+                )
+                if speaker_lang and speaker_lang not in translations and transcript:
                     translations[speaker_lang] = transcript
 
                 # Save to database
@@ -327,21 +408,22 @@ async def handle_session_websocket(
         session_logger.error(f"WebSocket error: {e}")
     finally:
         # Cleanup
-        connection_manager.disconnect(participant_id)
+        was_connected = connection_manager.disconnect(participant_id, websocket)
         
-        # Notify remaining participants
-        await connection_manager.broadcast_to_session(
-            session_id,
-            {
-                "type": "participant_left",
-                "participant": {
-                    "id": participant_id,
-                    "name": participant_info["name"],
+        if was_connected:
+            # Notify remaining participants
+            await connection_manager.broadcast_to_session(
+                session_id,
+                {
+                    "type": "participant_left",
+                    "participant": {
+                        "id": participant_id,
+                        "name": participant_info["name"],
+                    },
+                    "activeParticipants": connection_manager.get_session_participants(session_id),
                 },
-                "activeParticipants": connection_manager.get_session_participants(session_id),
-            },
-        )
-        
-        # Check if session is empty and can be closed
-        if not connection_manager.get_session_participants(session_id):
-            session_logger.info(f"Session {session_id} is now empty")
+            )
+
+            # Check if session is empty and can be closed
+            if not connection_manager.get_session_participants(session_id):
+                session_logger.info(f"Session {session_id} is now empty")

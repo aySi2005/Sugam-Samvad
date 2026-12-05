@@ -70,10 +70,12 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
   const socketRef = useRef(null);
   const recognitionRef = useRef(null);
   const messagesEndRef = useRef(null);
+  const autoTtsRef = useRef(autoTts);
 
   const myLanguageCode = (
     selectedOutputLanguage || participant?.participantLanguage || "en"
   ).toLowerCase();
+  const myLanguageCodeRef = useRef(myLanguageCode);
   const myMeta = LANGUAGE_META[myLanguageCode] || LANGUAGE_META.en;
 
   const handleLanguageSwitch = (nextLang) => {
@@ -97,6 +99,11 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
   useEffect(() => {
     scrollToBottom();
   }, [messages]);
+
+  useEffect(() => {
+    myLanguageCodeRef.current = myLanguageCode;
+    autoTtsRef.current = autoTts;
+  }, [myLanguageCode, autoTts]);
 
   // Speech synthesis for received translations
   const speakText = (text, langCode, msgId = null) => {
@@ -130,104 +137,124 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
     if (!session?.sessionCode || !participant?.id) return;
 
     let isSubscribed = true;
+    let reconnectTimer = null;
+    let retryCount = 0;
+    let socket = null;
 
-    const socket = createSessionWebSocket(session.sessionCode, participant.id, {
-      onOpen: () => {
-        if (!isSubscribed) return;
-        setSocketStatus("connected");
-      },
-      onMessage: (event) => {
-        if (!isSubscribed) return;
-        try {
-          const data = JSON.parse(event.data);
+    const connect = () => {
+      if (!isSubscribed) return;
+      setSocketStatus("connecting");
 
-          if (data.type === "session_connected") {
-            if (data.activeParticipants) {
-              setParticipants(data.activeParticipants);
-            }
-            if (Array.isArray(data.history) && data.history.length > 0) {
-              const formattedHistory = data.history.map((item) => {
-                const targetText =
-                  item.translations?.[myLanguageCode] ||
-                  item.translations?.[LANGUAGE_META[myLanguageCode]?.name] ||
-                  item.transcript;
-                return {
-                  id: item.id || Math.random().toString(),
-                  sender: item.participantName || "Participant",
-                  sourceLang: item.sourceLanguage || "en",
-                  text: targetText,
-                  originalText: item.transcript,
-                  timestamp: item.createdAt || new Date().toISOString(),
-                  isSelf: item.participantId === participant.id,
-                  risk: item.riskAnalysis,
-                };
-              });
-              setMessages(formattedHistory);
-            }
-          } else if (data.type === "participant_joined") {
-            if (data.activeParticipants) {
-              setParticipants(data.activeParticipants);
-            }
-          } else if (data.type === "participant_left") {
-            if (data.activeParticipants) {
-              setParticipants(data.activeParticipants);
-            }
-          } else if (data.type === "participant_updated") {
-            if (data.activeParticipants) {
-              setParticipants(data.activeParticipants);
-            }
-          } else if (data.type === "interpretation_received") {
-            const isFromMe = data.from?.participantId === participant.id;
-            const newMsg = {
-              id: data.interpretationId || Math.random().toString(),
-              sender: data.from?.participantName || "Participant",
-              sourceLang: data.from?.sourceLanguage || "auto",
-              text: data.translation || data.originalTranscript,
-              originalText: data.originalTranscript,
-              timestamp: data.timestamp || new Date().toISOString(),
-              isSelf: isFromMe,
-              risk: data.riskAnalysis,
-            };
+      socket = createSessionWebSocket(session.sessionCode, participant.id, {
+        onOpen: () => {
+          if (!isSubscribed) return;
+          retryCount = 0;
+          setSocketStatus("connected");
+        },
+        onMessage: (event) => {
+          if (!isSubscribed) return;
+          try {
+            const data = JSON.parse(event.data);
 
-            setMessages((prev) => [...prev, newMsg]);
+            if (data.type === "session_connected") {
+              if (data.activeParticipants) {
+                setParticipants(data.activeParticipants);
+              }
+              if (Array.isArray(data.history) && data.history.length > 0) {
+                const languageCode = myLanguageCodeRef.current;
+                const formattedHistory = data.history.map((item) => {
+                  const targetText =
+                    item.translations?.[languageCode] ||
+                    item.translations?.[LANGUAGE_META[languageCode]?.name] ||
+                    item.transcript;
+                  return {
+                    id: item.id || Math.random().toString(),
+                    sender: item.participantName || "Participant",
+                    sourceLang: item.sourceLanguage || "en",
+                    text: targetText,
+                    originalText: item.transcript,
+                    timestamp: item.createdAt || new Date().toISOString(),
+                    isSelf: item.participantId === participant.id,
+                    risk: item.riskAnalysis,
+                  };
+                });
+                setMessages(formattedHistory);
+              }
+            } else if (data.type === "participant_joined") {
+              if (data.activeParticipants) {
+                setParticipants(data.activeParticipants);
+              }
+            } else if (data.type === "participant_left") {
+              if (data.activeParticipants) {
+                setParticipants(data.activeParticipants);
+              }
+            } else if (data.type === "participant_updated") {
+              if (data.activeParticipants) {
+                setParticipants(data.activeParticipants);
+              }
+            } else if (data.type === "interpretation_received") {
+              const isFromMe = data.from?.participantId === participant.id;
+              const newMsg = {
+                id: data.interpretationId || Math.random().toString(),
+                sender: data.from?.participantName || "Participant",
+                sourceLang: data.from?.sourceLanguage || "auto",
+                text: data.translation || data.originalTranscript,
+                originalText: data.originalTranscript,
+                timestamp: data.timestamp || new Date().toISOString(),
+                isSelf: isFromMe,
+                risk: data.riskAnalysis,
+              };
 
-            if (autoTts && !isFromMe) {
-              speakText(newMsg.text, myLanguageCode, newMsg.id);
+              setMessages((prev) => [...prev, newMsg]);
+
+              if (autoTtsRef.current && !isFromMe) {
+                speakText(newMsg.text, myLanguageCodeRef.current, newMsg.id);
+              }
             }
-          } else if (data.type === "interpretation_sent") {
-            // Already handled or reflected
+          } catch (err) {
+            console.error("Session socket message error:", err);
           }
-        } catch (err) {
-          console.error("Session socket message error:", err);
-        }
-      },
-      onError: () => {
-        if (!isSubscribed) return;
-        setSocketStatus("error");
-      },
-      onClose: () => {
-        if (!isSubscribed) return;
-        setSocketStatus("disconnected");
-      },
-    });
+        },
+        onError: () => {
+          if (!isSubscribed) return;
+          setSocketStatus("error");
+        },
+        onClose: () => {
+          if (!isSubscribed) return;
+          setSocketStatus("connecting");
+          const delay = Math.min(30000, 1000 * 2 ** retryCount);
+          retryCount = Math.min(retryCount + 1, 5);
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            connect();
+          }, delay);
+        },
+      });
 
-    socketRef.current = socket;
+      socketRef.current = socket;
+    };
+
+    connect();
 
     // Keepalive ping every 25 seconds
     const pingInterval = setInterval(() => {
-      if (socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({ type: "keep_alive" }));
+      const activeSocket = socketRef.current;
+      if (activeSocket?.readyState === WebSocket.OPEN) {
+        activeSocket.send(JSON.stringify({ type: "keep_alive" }));
       }
     }, 25000);
 
     return () => {
       isSubscribed = false;
       clearInterval(pingInterval);
-      if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
-        socket.close();
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      const activeSocket = socketRef.current;
+      socketRef.current = null;
+      if (activeSocket?.readyState === WebSocket.OPEN || activeSocket?.readyState === WebSocket.CONNECTING) {
+        activeSocket.close();
       }
     };
-  }, [session?.sessionCode, participant?.id, myLanguageCode, autoTts]);
+  }, [session?.sessionCode, participant?.id]);
 
   // Setup Web Speech Recognition for live microphone input
   const toggleSpeechRecognition = () => {
@@ -280,28 +307,6 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
     }
   };
 
-  // Helper to build translations for all known languages
-  const buildTranslations = (text, sourceLang) => {
-    // Check if matching sample phrase
-    const match = SAMPLE_PHRASES.find(
-      (p) =>
-        p[sourceLang]?.toLowerCase().trim() === text.toLowerCase().trim() ||
-        p.en?.toLowerCase().trim() === text.toLowerCase().trim()
-    );
-
-    if (match) {
-      return { ...match };
-    }
-
-    // Default translations dict: ensure all known languages have an entry
-    const trans = {};
-    Object.keys(LANGUAGE_META).forEach((langKey) => {
-      trans[langKey] = text;
-      trans[LANGUAGE_META[langKey].name] = text;
-    });
-    return trans;
-  };
-
   const handleSendMessage = (customText = null) => {
     const textToSend = (customText || inputText).trim();
     if (!textToSend) return;
@@ -310,8 +315,6 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
       alert("Connecting to session server, please wait a moment...");
       return;
     }
-
-    const translations = buildTranslations(textToSend, myLanguageCode);
 
     // Compute basic risk indicator for sensitive terms
     const lowered = textToSend.toLowerCase();
@@ -326,7 +329,6 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
       type: "interpretation",
       transcript: textToSend,
       sourceLanguage: myLanguageCode,
-      translations: translations,
       risk_analysis: riskAnalysis,
     };
 

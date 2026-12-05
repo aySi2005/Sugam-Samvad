@@ -8,6 +8,7 @@ if hasattr(sys.stderr, "reconfigure"):
 
 from fastapi import FastAPI, Header, HTTPException, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 
 from app.services import storage
 from app.services import session_manager
@@ -115,6 +116,27 @@ async def get_sessions(user_id: int | None = None):
     return {
         "sessions": sessions,
     }
+
+
+@app.get("/api/sessions/{session_id}/pdf")
+async def download_meeting_transcript_pdf(
+    session_id: int,
+    user_id: int | None = None,
+):
+    if user_id is None:
+        raise HTTPException(status_code=400, detail="user_id is required.")
+
+    pdf_data = storage.get_meeting_transcript_pdf(session_id, user_id)
+    if pdf_data is None:
+        raise HTTPException(status_code=404, detail="Meeting PDF not found.")
+
+    return Response(
+        content=pdf_data,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="meeting-{session_id}.pdf"',
+        },
+    )
 
 
 @app.get("/api/admin/status")

@@ -1,10 +1,16 @@
+import { API_BASE } from "../config";
+
 function WorkspaceDashboard({
   t,
   listening,
+  paused,
+  pausePending,
   selectedInputLanguage,
   changeInputLanguage,
   inputLanguageNames,
   startListening,
+  pauseListening,
+  resumeListening,
   stopListening,
   languages,
   selectedLanguages,
@@ -55,18 +61,35 @@ function WorkspaceDashboard({
 
         <div className="mic-zone">
           <button
-            className={`big-mic ${listening ? "recording" : ""}`}
+            className={`big-mic ${listening && !paused ? "recording" : ""}`}
             onClick={listening ? stopListening : startListening}
             aria-label={listening ? "Stop listening" : "Start listening"}
+            disabled={pausePending}
           >
             {listening ? "■" : "🎙"}
           </button>
 
-          <strong>{listening ? t.stop : t.start}</strong>
+          <strong>{paused ? "Paused" : listening ? t.stop : t.start}</strong>
 
           <span>
-            {listening ? "Microphone is active" : "Ready for live interpretation"}
+            {pausePending
+              ? "Finalizing current speech..."
+              : paused
+                ? "Microphone paused; transcript saved"
+                : listening
+                  ? "Speech auto-detected; analysis follows each utterance"
+                  : "Start once to enable automatic speech detection"}
           </span>
+
+          {listening && (
+            <button
+              className="pause-mic"
+              onClick={paused ? resumeListening : pauseListening}
+              disabled={pausePending}
+            >
+              {pausePending ? "Finalizing..." : paused ? "Resume" : "Pause"}
+            </button>
+          )}
         </div>
 
         <div className="control-column">
@@ -146,7 +169,7 @@ function WorkspaceDashboard({
               <h3>{t.transcript}</h3>
             </div>
 
-            {listening && (
+            {listening && !paused && !pausePending && (
               <span className="live-label">
                 <i />
                 LIVE
@@ -165,7 +188,9 @@ function WorkspaceDashboard({
 
             {liveTranscript && <p className="live-transcript">{liveTranscript}</p>}
 
-            {!liveTranscript && transcriptHistory.length === 0 && <p>Listening...</p>}
+            {!liveTranscript && transcriptHistory.length === 0 && (
+              <p>{paused ? "Paused. No speech was detected." : listening ? "Listening..." : "Start listening to transcribe speech."}</p>
+            )}
           </div>
         </div>
 
@@ -273,6 +298,27 @@ function WorkspaceDashboard({
                   <span>{session.targetLanguages.join(", ") || "No targets selected"}</span>
                   <span>{session.segments?.length || 0} saved segments</span>
                 </div>
+
+                {session.segments?.length > 0 && (
+                  <details className="session-transcript-details">
+                    <summary>View saved transcript</summary>
+                    <div>
+                      {session.segments.map(segment => (
+                        <p key={segment.id}>{segment.transcript}</p>
+                      ))}
+                    </div>
+                  </details>
+                )}
+
+                {session.pdfAvailable && (
+                  <a
+                    className="session-pdf-download"
+                    href={`${API_BASE}/api/sessions/${session.id}/pdf?user_id=${session.userId}`}
+                    download={`meeting-${session.id}.pdf`}
+                  >
+                    Download PDF
+                  </a>
+                )}
               </article>
             ))}
           </div>

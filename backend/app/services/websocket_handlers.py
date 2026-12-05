@@ -4,6 +4,7 @@ import logging
 import os
 import secrets
 import time
+from datetime import datetime, timezone
 
 import numpy as np
 from fastapi import WebSocket, WebSocketDisconnect
@@ -17,6 +18,7 @@ from app.services import storage
 from app.services.audio_pipeline import SAMPLE_RATE, transcribe_pcm, translate_languages
 from app.services.context_manager import ContextManager
 from app.services.risk_detector import detect_risk
+from app.services.transcript_pdf import create_transcript_pdf
 
 logging.basicConfig(
     level=logging.INFO,
@@ -163,9 +165,12 @@ def build_websocket_endpoint(vad_model):
         live_translation_worker_task = None
 
         background_tasks = set()
+        finalization_tasks = set()
         closed = False
+        recording_paused = False
         current_session_id = None
         current_user_id = None
+        current_session_started_at = None
         current_target_languages = []
 
         message_window_start = time.monotonic()
@@ -354,6 +359,39 @@ def build_websocket_endpoint(vad_model):
                     live_translation_worker()
                 )
 
+        async def translate_final(
+            text: str,
+            source_language: str,
+            saved_segment_id: int | None,
+        ):
+            try:
+                translations = await translate_languages(
+                    text,
+                    source_language,
+                )
+            except Exception as error:
+                logging.getLogger(__name__).warning(
+                    "Final translation failed: %s",
+                    error,
+                )
+                return
+
+            if not translations:
+                return
+
+            await safe_send({
+                "type": "translations",
+                "translations": translations,
+            })
+
+            if saved_segment_id is not None:
+                storage.update_segment_translations(
+                    saved_segment_id,
+                    translations,
+                )
+
+            print("🌍 FINAL TRANSLATIONS SENT")
+
         async def process_final(
             pcm_copy: bytes,
             final_utterance_id: int,
@@ -427,29 +465,25 @@ def build_websocket_endpoint(vad_model):
                 "data": risk_analysis,
             })
 
-            translations = await translate_languages(
-                translation_text,
-                source_language_code,
-            )
-
-            if translations:
-                await safe_send({
-                    "type": "translations",
-                    "translations": translations,
-                })
-
-                print("🌍 FINAL TRANSLATIONS SENT")
-
+            saved_segment_id = None
             if current_session_id is not None:
-                storage.save_segment(
+                saved_segment_id = storage.save_segment(
                     current_session_id,
                     text,
-                    translations or [],
+                    {},
                 )
 
             context_manager.add_sentence(
                 text,
                 source_language_code,
+            )
+
+            start_task(
+                translate_final(
+                    translation_text,
+                    source_language_code,
+                    saved_segment_id,
+                )
             )
 
             print(
@@ -509,12 +543,15 @@ def build_websocket_endpoint(vad_model):
                 "state": "speech_end",
             })
 
-            start_task(
+            final_task = start_task(
                 process_final(
                     final_pcm,
                     final_utterance_id,
                 )
             )
+            finalization_tasks.add(final_task)
+            final_task.add_done_callback(finalization_tasks.discard)
+            return final_task
 
         async def process_vad_frame(frame: bytes):
             nonlocal pre_speech_buffer
@@ -548,19 +585,102 @@ def build_websocket_endpoint(vad_model):
             if not speech_active:
                 if vad_event and "start" in vad_event:
                     await begin_speech()
-                return
+                return None
 
             speech_buffer.extend(frame)
 
             if vad_event and "end" in vad_event:
-                await finish_speech()
-                return
+                return await finish_speech()
 
             now = time.monotonic()
 
             if now - last_partial_time >= PARTIAL_INTERVAL_SECONDS:
                 last_partial_time = now
                 queue_latest_partial()
+
+            return None
+
+        async def finalize_recording(acknowledgment: str):
+            nonlocal recording_paused
+            nonlocal vad_input_buffer
+
+            recording_paused = True
+            final_task = None
+
+            if vad_input_buffer:
+                frame = bytes(vad_input_buffer)
+                vad_input_buffer.clear()
+                if len(frame) < VAD_FRAME_BYTES:
+                    frame += bytes(VAD_FRAME_BYTES - len(frame))
+                final_task = await process_vad_frame(frame)
+
+            if speech_active:
+                final_task = await finish_speech()
+
+            pending_tasks = list(finalization_tasks)
+            if final_task is not None and final_task not in pending_tasks:
+                pending_tasks.append(final_task)
+
+            if pending_tasks:
+                results = await asyncio.gather(
+                    *pending_tasks,
+                    return_exceptions=True,
+                )
+                for result in results:
+                    if isinstance(result, Exception):
+                        logging.getLogger(__name__).error(
+                            "Final speech processing failed: %s",
+                            result,
+                        )
+
+            response = {"type": acknowledgment}
+            if (
+                acknowledgment == "recording_stopped"
+                and current_session_id is not None
+                and current_user_id is not None
+            ):
+                session = storage.get_session(current_session_id, current_user_id)
+                if session is not None:
+                    duration_seconds = (
+                        max(0, int(time.monotonic() - current_session_started_at))
+                        if current_session_started_at is not None
+                        else 0
+                    )
+                    completed_at = datetime.now(timezone.utc).isoformat()
+                    title = f"Interpretation Meeting #{current_session_id}"
+                    pdf_data = None
+
+                    try:
+                        pdf_data = create_transcript_pdf(
+                            title=title,
+                            source_language=session["sourceLanguage"],
+                            target_languages=session["targetLanguages"],
+                            segments=session["segments"],
+                            created_at=completed_at,
+                            duration_seconds=duration_seconds,
+                        )
+                    except Exception as error:
+                        logging.getLogger(__name__).exception(
+                            "Failed to create meeting PDF: %s",
+                            error,
+                        )
+
+                    meeting_transcript_id = storage.save_meeting_transcript(
+                        user_id=current_user_id,
+                        session_id=current_session_id,
+                        title=title,
+                        source_language=session["sourceLanguage"],
+                        target_languages=session["targetLanguages"],
+                        segments=session["segments"],
+                        duration_seconds=duration_seconds,
+                        pdf_data=pdf_data,
+                    )
+                    response.update({
+                        "meetingTranscriptId": meeting_transcript_id,
+                        "pdfAvailable": pdf_data is not None,
+                    })
+
+            await safe_send(response)
 
         try:
             await safe_send({
@@ -601,6 +721,8 @@ def build_websocket_endpoint(vad_model):
                         continue
 
                     if data.get("type") == "SESSION_START":
+                        recording_paused = False
+                        current_session_started_at = time.monotonic()
                         try:
                             current_user_id = int(data.get("user_id", current_user_id or 0) or 0)
                         except (TypeError, ValueError):
@@ -624,6 +746,24 @@ def build_websocket_endpoint(vad_model):
                             current_session_id = None
                             print("📜 SESSION STARTED WITHOUT USER ID")
 
+                        continue
+
+                    if data.get("type") == "PAUSE_RECORDING":
+                        await finalize_recording("recording_paused")
+                        continue
+
+                    if data.get("type") == "STOP_RECORDING":
+                        await finalize_recording("recording_stopped")
+                        continue
+
+                    if data.get("type") == "RESUME_RECORDING":
+                        recording_paused = False
+                        await safe_send({"type": "recording_resumed"})
+                        continue
+
+                    if data.get("type") == "SPEECH_END":
+                        if speech_active:
+                            await finish_speech()
                         continue
 
                     if data.get("type") == "SOURCE_LANGUAGE":
@@ -689,6 +829,9 @@ def build_websocket_endpoint(vad_model):
                     continue
 
                 if message.get("bytes") is not None:
+                    if recording_paused:
+                        continue
+
                     audio_bytes = message["bytes"]
 
                     if len(audio_bytes) > MAX_AUDIO_MESSAGE_BYTES:
