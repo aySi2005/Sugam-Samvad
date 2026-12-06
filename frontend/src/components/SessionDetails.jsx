@@ -1,6 +1,6 @@
 import { useState } from "react";
 
-export default function SessionDetails({ session, onStartSession, onClose }) {
+export default function SessionDetails({ session, onStartSession, onClose, joining, joinError }) {
   const [copiedCode, setCopiedCode] = useState(false);
 
   const copySessionCode = () => {
@@ -18,10 +18,10 @@ export default function SessionDetails({ session, onStartSession, onClose }) {
 
   return (
     <div className="session-details-modal" onClick={onClose}>
-      <div className="modal-content" onClick={(e) => e.stopPropagation()}>
-        <button className="close-btn" onClick={onClose}>×</button>
+      <div className="modal-content" role="dialog" aria-modal="true" aria-label="Session details" onClick={(e) => e.stopPropagation()}>
+        <button className="close-btn" onClick={onClose} aria-label="Close session details">×</button>
 
-        <h2>Session Created Successfully!</h2>
+        <h2>Session created</h2>
 
         <div className="session-info">
           <div className="info-section">
@@ -33,7 +33,7 @@ export default function SessionDetails({ session, onStartSession, onClose }) {
                 onClick={copySessionCode}
                 title="Copy session code"
               >
-                {copiedCode ? "✓ Copied" : "📋 Copy"}
+                {copiedCode ? "Copied" : "Copy"}
               </button>
             </div>
           </div>
@@ -50,7 +50,7 @@ export default function SessionDetails({ session, onStartSession, onClose }) {
                 className="download-btn"
                 onClick={downloadQRCode}
               >
-                ⬇️ Download QR Code
+                Download QR code
               </button>
             </div>
           </div>
@@ -80,11 +80,13 @@ export default function SessionDetails({ session, onStartSession, onClose }) {
           </div>
         </div>
 
+        {joinError && <p className="dip-status" role="alert">{joinError}</p>}
         <button
           className="btn-primary start-btn"
           onClick={onStartSession}
+          disabled={joining}
         >
-          ✓ Start Session
+          {joining ? "Joining…" : "Start session"}
         </button>
       </div>
 
@@ -176,7 +178,7 @@ export default function SessionDetails({ session, onStartSession, onClose }) {
           font-family: 'Courier New', monospace;
           font-size: 18px;
           font-weight: bold;
-          color: #0066cc;
+          color: var(--dip-action);
           flex: 1;
           border: 1px solid #e0e0e0;
         }
@@ -243,7 +245,7 @@ export default function SessionDetails({ session, onStartSession, onClose }) {
         .btn-primary {
           width: 100%;
           padding: 14px;
-          background-color: #0066cc;
+          background-color: var(--dip-action);
           color: white;
           border: none;
           border-radius: 4px;
@@ -255,7 +257,7 @@ export default function SessionDetails({ session, onStartSession, onClose }) {
         }
 
         .btn-primary:hover {
-          background-color: #0052a3;
+          background-color: var(--dip-action-hover);
         }
 
         .start-btn {

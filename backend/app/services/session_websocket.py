@@ -6,14 +6,15 @@ Handles participant connections, message routing, and session management.
 import asyncio
 import json
 import logging
+import secrets
 from typing import Dict, Set
 from datetime import datetime, timezone
 
 from fastapi import WebSocket, WebSocketDisconnect
 
-from app.services import storage
-from app.services import session_manager
-from app.services.audio_pipeline import LANGUAGE_NAMES
+from app.services import storage, meeting_workspace
+from app.services.languages import LANGUAGE_CODES, LANGUAGE_NAMES
+from app.services.risk_detector import detect_risk
 from app.services.translation import translate_text
 
 logging.basicConfig(
@@ -33,6 +34,7 @@ class SessionConnectionManager:
         self.active_connections: Dict[int, Dict[int, WebSocket]] = {}
         # participant_id -> (session_id, participant_info)
         self.participant_map: Dict[int, tuple] = {}
+        self.delivered_statements: dict[int, set[int]] = {}
     
     async def connect(
         self,
@@ -40,14 +42,17 @@ class SessionConnectionManager:
         participant_id: int,
         websocket: WebSocket,
         participant_info: dict,
+        accepted: bool = False,
     ):
         """Register a new participant connection."""
-        await websocket.accept()
+        if not accepted:
+            await websocket.accept()
 
         session_connections = self.active_connections.setdefault(session_id, {})
         previous_socket = session_connections.get(participant_id)
         session_connections[participant_id] = websocket
         self.participant_map[participant_id] = (session_id, participant_info)
+        self.delivered_statements[participant_id] = set()
 
         if previous_socket is not None and previous_socket is not websocket:
             try:
@@ -55,10 +60,7 @@ class SessionConnectionManager:
             except Exception:
                 pass
         
-        session_logger.info(
-            f"Participant {participant_info['name']} ({participant_info['language']}) "
-            f"connected to session {session_id}"
-        )
+        session_logger.info("Participant %s connected to room %s", participant_id, session_id)
     
     def disconnect(self, participant_id: int, websocket: WebSocket | None = None) -> bool:
         """Unregister a participant connection."""
@@ -77,10 +79,9 @@ class SessionConnectionManager:
                     del self.active_connections[session_id]
             
             del self.participant_map[participant_id]
+            self.delivered_statements.pop(participant_id, None)
             
-            session_logger.info(
-                f"Participant {participant_info['name']} disconnected from session {session_id}"
-            )
+            session_logger.info("Participant %s disconnected from room %s", participant_id, session_id)
             return True
 
         return False
@@ -95,7 +96,7 @@ class SessionConnectionManager:
         if session_id not in self.active_connections:
             return
         
-        for participant_id, websocket in self.active_connections[session_id].items():
+        for participant_id, websocket in list(self.active_connections[session_id].items()):
             if exclude_participant and participant_id == exclude_participant:
                 continue
             
@@ -104,35 +105,10 @@ class SessionConnectionManager:
             except Exception as e:
                 session_logger.warning(f"Failed to send message to participant {participant_id}: {e}")
     
-    LANGUAGE_CODE_NAME_MAP = {
-        "en": "english",
-        "hi": "hindi",
-        "fr": "french",
-        "ar": "arabic",
-        "es": "spanish",
-        "ru": "russian",
-        "it": "italian",
-        "ja": "japanese",
-        "de": "german",
-        "he": "hebrew",
-        "english": "en",
-        "hindi": "hi",
-        "french": "fr",
-        "arabic": "ar",
-        "spanish": "es",
-        "russian": "ru",
-        "italian": "it",
-        "japanese": "ja",
-        "german": "de",
-        "hebrew": "he",
-    }
-
-    @classmethod
-    def canonical_language(cls, language: str) -> str:
+    @staticmethod
+    def canonical_language(language: str) -> str:
         normalized = (language or "").strip().lower()
-        if len(normalized) == 2 or normalized == "auto":
-            return normalized
-        return cls.LANGUAGE_CODE_NAME_MAP.get(normalized, normalized)
+        return LANGUAGE_CODES.get(normalized, normalized)
 
     @classmethod
     def normalize_translations(cls, translations: dict) -> dict:
@@ -172,10 +148,12 @@ class SessionConnectionManager:
         
         for participant in target_participants:
             participant_id = participant["id"]
-            if participant_id in self.active_connections[session_id]:
-                websocket = self.active_connections[session_id][participant_id]
+            websocket = self.active_connections.get(session_id, {}).get(participant_id)
+            if websocket:
                 try:
                     await websocket.send_json(message)
+                    if message.get("saved") and message.get("interpretationId"):
+                        self.delivered_statements.get(participant_id, set()).add(message["interpretationId"])
                 except Exception as e:
                     session_logger.warning(f"Failed to send to participant {participant_id}: {e}")
     
@@ -190,7 +168,8 @@ class SessionConnectionManager:
                 _, info = self.participant_map[participant_id]
                 participants.append({
                     "id": participant_id,
-                    **info,
+                    "name": info["name"],
+                    "language": info["language"],
                 })
         
         return participants
@@ -198,6 +177,53 @@ class SessionConnectionManager:
 
 # Global instance
 connection_manager = SessionConnectionManager()
+
+
+def _history(room: dict, member: dict, state: dict) -> list[dict]:
+    owner = room.get("creatorUserId")
+    if state["options"]["transcript_access"] == "host" and (owner is None or owner != member.get("user_id")):
+        return []
+    meeting_workspace.prune_expired(room["id"])
+    return storage.get_session_interpretations(room["id"])
+
+
+async def publish_room_state(room_id: int, state: dict, *, refresh_history: bool = False, host_id: int | None = None):
+    options = state["options"]
+    history = storage.get_session_interpretations(room_id) if refresh_history else []
+    for participant_id, socket in list(connection_manager.active_connections.get(room_id, {}).items()):
+        entry = connection_manager.participant_map.get(participant_id)
+        if not entry:
+            continue
+        try:
+            if not meeting_workspace.member_allowed(entry[1], options):
+                await socket.close(code=1008)
+            else:
+                message = {"type": "room_settings", **state}
+                if refresh_history:
+                    allowed = options["transcript_access"] == "participants" or (host_id is not None and host_id == entry[1].get("user_id"))
+                    message["history"] = history if allowed else []
+                    connection_manager.delivered_statements[participant_id] = {item["id"] for item in message["history"]}
+                await socket.send_json(message)
+        except (RuntimeError, WebSocketDisconnect):
+            continue
+
+
+async def publish_correction(room_id: int, update: dict, host_id: int):
+    state = meeting_workspace.room_state(room_id)
+    for participant_id, socket in list(connection_manager.active_connections.get(room_id, {}).items()):
+        entry = connection_manager.participant_map.get(participant_id)
+        if not entry or not meeting_workspace.member_allowed(entry[1], state["options"]):
+            continue
+        if (
+            state["options"]["transcript_access"] == "host"
+            and entry[1].get("user_id") != host_id
+            and update["interpretationId"] not in connection_manager.delivered_statements.get(participant_id, set())
+        ):
+            continue
+        try:
+            await socket.send_json({"type": "interpretation_corrected", **update})
+        except (RuntimeError, WebSocketDisconnect):
+            continue
 
 
 async def translate_for_session(
@@ -213,6 +239,7 @@ async def translate_for_session(
         for participant in connection_manager.get_session_participants(session_id)
     }
     source_code = connection_manager.canonical_language(source_language)
+    state = meeting_workspace.room_state(session_id)
 
     async def translate_one(language_code: str):
         language_name = LANGUAGE_NAMES.get(language_code)
@@ -223,10 +250,13 @@ async def translate_for_session(
 
         try:
             translated = await asyncio.to_thread(
-                translate_text,
+                meeting_workspace.translate_with_glossary,
                 transcript,
-                language_name,
-                source_language,
+                source_code,
+                language_code,
+                state["glossary"],
+                state["options"]["external_processing"],
+                translate_text,
             )
             return language_code, translated or ""
         except Exception as error:
@@ -247,6 +277,8 @@ async def handle_session_websocket(
     participant_id: int,
     participant_info: dict,
     vad_model,
+    *,
+    accepted: bool = False,
 ):
     """
     Handle WebSocket connection for a participant in an interpretation session.
@@ -255,26 +287,30 @@ async def handle_session_websocket(
     # Get session
     session = storage.get_interpretation_session(session_code)
     if session is None:
-        await websocket.accept()
+        if not accepted:
+            await websocket.accept()
         await websocket.close(code=1008, reason="Session not found")
         return
     
     session_id = session["id"]
     
     # Connect to session
-    await connection_manager.connect(session_id, participant_id, websocket, participant_info)
+    await connection_manager.connect(session_id, participant_id, websocket, participant_info, accepted=accepted)
     
     # Send welcome / connected state to this participant including room history
     try:
-        existing_interpretations = storage.get_session_interpretations(session_id)
+        state = meeting_workspace.room_state(session_id)
+        existing_interpretations = _history(session, participant_info, state)
+        connection_manager.delivered_statements[participant_id] = {item["id"] for item in existing_interpretations}
         await websocket.send_json({
             "type": "session_connected",
             "sessionId": session_id,
             "sessionCode": session_code,
             "sessionTitle": session.get("title") or "Diplomatic Session",
-            "participant": participant_info,
+            "participant": {"id": participant_id, "name": participant_info["name"], "language": participant_info["language"]},
             "activeParticipants": connection_manager.get_session_participants(session_id),
             "history": existing_interpretations,
+            "roomState": state,
         })
     except Exception as e:
         session_logger.warning(f"Failed to send initial session state: {e}")
@@ -296,16 +332,32 @@ async def handle_session_websocket(
     try:
         while True:
             data = await websocket.receive_text()
-            message = json.loads(data)
+            try:
+                message = json.loads(data) if len(data) < 32768 else None
+            except ValueError:
+                message = None
+            if not isinstance(message, dict):
+                await websocket.send_json({"type": "error", "message": "That request could not be processed."})
+                continue
             
             message_type = message.get("type")
             
             # Handle different message types
             if message_type == "interpretation":
                 # Translate centrally so every participant receives a real translation.
-                transcript = message.get("transcript", "")
-                risk_analysis = message.get("risk_analysis")
-                source_language = message.get("sourceLanguage", participant_info.get("language", "auto"))
+                state = meeting_workspace.room_state(session_id)
+                if not state["active"] or not meeting_workspace.member_allowed(participant_info, state["options"]):
+                    await websocket.close(code=1008)
+                    return
+                raw_text = message.get("transcript")
+                transcript = raw_text.strip() if isinstance(raw_text, str) else ""
+                if not transcript or len(transcript) > 4500:
+                    await websocket.send_json({"type": "error", "message": "Enter a statement of up to 4,500 characters."})
+                    continue
+                risk_analysis = detect_risk(transcript)
+                source_language = message.get("sourceLanguage")
+                if not isinstance(source_language, str) or source_language not in LANGUAGE_NAMES:
+                    source_language = participant_info.get("language", "auto")
 
                 translations = await translate_for_session(
                     transcript,
@@ -318,11 +370,32 @@ async def handle_session_websocket(
                     if text
                 }
 
-                speaker_lang = connection_manager.canonical_language(
-                    participant_info.get("language", "en")
+                if source_language in LANGUAGE_NAMES:
+                    translations.setdefault(source_language, transcript)
+
+                saved_id = storage.save_interpretation(
+                    interpretation_session_id=session_id,
+                    participant_id=participant_id,
+                    source_language=source_language,
+                    transcript=transcript,
+                    translations=translations,
+                    risk_analysis=risk_analysis,
                 )
-                if speaker_lang and speaker_lang not in translations and transcript:
-                    translations[speaker_lang] = transcript
+                interpretation_id = saved_id or secrets.token_urlsafe(12)
+                timestamp = datetime.now(timezone.utc).isoformat()
+                common = {
+                    "interpretationId": interpretation_id,
+                    "revision": 0,
+                    "saved": saved_id is not None,
+                    "from": {
+                        "participantId": participant_id,
+                        "participantName": participant_info["name"],
+                        "sourceLanguage": source_language,
+                    },
+                    "originalTranscript": transcript,
+                    "riskAnalysis": risk_analysis,
+                    "timestamp": timestamp,
+                }
 
                 target_languages = {
                     connection_manager.canonical_language(participant.get("language", ""))
@@ -334,26 +407,11 @@ async def handle_session_websocket(
                         target_language,
                         {
                             "type": "translation_unavailable",
+                            **common,
                             "targetLanguage": target_language,
-                            "originalTranscript": transcript,
-                            "from": {
-                                "participantId": participant_id,
-                                "participantName": participant_info["name"],
-                            },
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
                         },
                     )
 
-                # Save to database
-                interpretation_id = storage.save_interpretation(
-                    interpretation_session_id=session_id,
-                    participant_id=participant_id,
-                    source_language=source_language,
-                    transcript=transcript,
-                    translations=translations,
-                    risk_analysis=risk_analysis,
-                )
-                
                 # Route translations to participants based on their language preference
                 for target_language, translation_text in translations.items():
                     await connection_manager.send_to_participant_language(
@@ -361,17 +419,12 @@ async def handle_session_websocket(
                         target_language,
                         {
                             "type": "interpretation_received",
-                            "interpretationId": interpretation_id,
-                            "from": {
-                                "participantId": participant_id,
-                                "participantName": participant_info["name"],
-                                "sourceLanguage": source_language,
-                            },
-                            "originalTranscript": transcript,
+                            **common,
                             "translation": translation_text,
                             "targetLanguage": target_language,
-                            "riskAnalysis": risk_analysis,
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                            "comparison": meeting_workspace.review_translation(
+                                transcript, source_language, target_language, translation_text, state["glossary"],
+                            ),
                         },
                     )
 
@@ -393,9 +446,12 @@ async def handle_session_websocket(
                 })
 
             elif message_type == "language_change":
+                language = message.get("language")
+                if not isinstance(language, str) or language not in LANGUAGE_NAMES:
+                    continue
                 updated_participant = storage.update_participant_language(
                     participant_id,
-                    message.get("language", ""),
+                    language,
                 )
                 if updated_participant is None:
                     continue
@@ -428,8 +484,12 @@ async def handle_session_websocket(
     
     except WebSocketDisconnect:
         session_logger.info(f"WebSocket disconnect: participant {participant_id}")
-    except Exception as e:
-        session_logger.error(f"WebSocket error: {e}")
+    except Exception:
+        session_logger.exception("Room connection failed")
+        try:
+            await websocket.send_json({"type": "error", "message": "The room is temporarily unavailable."})
+        except (RuntimeError, WebSocketDisconnect):
+            pass
     finally:
         # Cleanup
         was_connected = connection_manager.disconnect(participant_id, websocket)

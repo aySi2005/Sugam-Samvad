@@ -1,14 +1,14 @@
 
 :root {
-  --navy: #073b70;
-  --dark-blue: #062f59;
-  --blue: #1765b5;
-  --light-blue: #eef6ff;
-  --border: #d9e6f3;
-  --orange: #f39a32;
-  --green: #159447;
-  --text: #102f56;
-  --muted: #6e8198;
+  --navy: #59372c;
+  --dark-blue: #29251f;
+  --blue: #814433;
+  --light-blue: #f7f3eb;
+  --border: #d9d1c3;
+  --orange: #ae653f;
+  --green: #3f674d;
+  --text: #27231e;
+  --muted: #5d554a;
 }
 
 * {
@@ -18,9 +18,9 @@
 body {
   margin: 0;
   min-width: 320px;
-  background: #f4f4f4;
+  background: #fffefa;
   color: var(--text);
-  font-family: "Noto Sans", "Noto Sans Devanagari", "Segoe UI", Arial, sans-serif;
+  font-family: var(--portal-font);
 }
 
 .login-page {
@@ -441,7 +441,7 @@ button {
 .government-title {
   margin-top: 2px;
   color: #333333;
-  font-family: "Noto Sans", "Noto Sans Devanagari", "Segoe UI", Arial, sans-serif;
+  font-family: var(--portal-font);
   font-size: 17px;
   font-weight: 600;
   letter-spacing: 0.2px;
@@ -450,7 +450,7 @@ button {
 .brand-section h1 {
   margin: 0;
   color: #123b67;
-  font-family: "Noto Sans", "Noto Sans Devanagari", "Segoe UI", Arial, sans-serif;
+  font-family: var(--portal-font);
   font-size: clamp(38px, 3.6vw, 54px);
   font-weight: 700;
   letter-spacing: 0.5px;

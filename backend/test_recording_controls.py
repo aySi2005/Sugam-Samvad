@@ -133,7 +133,7 @@ def test_recording_control_finishes_speech_and_saves_before_translation(
         events=events,
     )
 
-    asyncio.run(websocket_handlers.build_websocket_endpoint(None)(socket))
+    asyncio.run(websocket_handlers.build_websocket_endpoint(None)(socket, 7))
 
     message_types = [message.get("type") for message in socket.sent]
     assert "final_transcript" in message_types
@@ -165,6 +165,7 @@ def test_session_history_includes_saved_transcript_segments(monkeypatch, tmp_pat
             "id": 1,
             "transcript": "Final sentence",
             "translations": {"Hindi": "अनुवाद"},
+                "riskAnalysis": None,
             "createdAt": sessions[0]["segments"][0]["createdAt"],
         }
     ]
@@ -232,7 +233,7 @@ def test_silence_auto_finalizes_without_pause_or_stop(monkeypatch):
         ]
     )
 
-    asyncio.run(websocket_handlers.build_websocket_endpoint(None)(socket))
+    asyncio.run(websocket_handlers.build_websocket_endpoint(None)(socket, 7))
 
     message_types = [message.get("type") for message in socket.sent]
     assert "final_transcript" in message_types

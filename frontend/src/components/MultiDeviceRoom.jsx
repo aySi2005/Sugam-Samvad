@@ -1,17 +1,21 @@
 import { useState, useEffect, useRef } from "react";
+import { RTL_LANGUAGE_CODES } from "../data/portalData";
+import { findSpeechVoice, SPEECH_LANGUAGE_CODES } from "../services/tts";
 import { createSessionWebSocket } from "../services/websocket";
+import RoomTools, { TranslationEditor } from "./RoomTools";
+import { defaultRoomOptions } from "../data/roomOptions";
 
 const LANGUAGE_META = {
-  en: { name: "English", flag: "🇬🇧", voiceCode: "en-US" },
-  hi: { name: "Hindi", flag: "🇮🇳", voiceCode: "hi-IN" },
-  fr: { name: "French", flag: "🇫🇷", voiceCode: "fr-FR" },
-  ar: { name: "Arabic", flag: "🇸🇦", voiceCode: "ar-SA" },
-  es: { name: "Spanish", flag: "🇪🇸", voiceCode: "es-ES" },
-  ru: { name: "Russian", flag: "🇷🇺", voiceCode: "ru-RU" },
-  it: { name: "Italian", flag: "🇮🇹", voiceCode: "it-IT" },
-  ja: { name: "Japanese", flag: "🇯🇵", voiceCode: "ja-JP" },
-  de: { name: "German", flag: "🇩🇪", voiceCode: "de-DE" },
-  he: { name: "Hebrew", flag: "🇮🇱", voiceCode: "he-IL" },
+  en: { name: "English", flag: "🇬🇧" },
+  hi: { name: "Hindi", flag: "🇮🇳" },
+  fr: { name: "French", flag: "🇫🇷" },
+  ar: { name: "Arabic", flag: "🇸🇦" },
+  es: { name: "Spanish", flag: "🇪🇸" },
+  ru: { name: "Russian", flag: "🇷🇺" },
+  it: { name: "Italian", flag: "🇮🇹" },
+  ja: { name: "Japanese", flag: "🇯🇵" },
+  de: { name: "German", flag: "🇩🇪" },
+  he: { name: "Hebrew", flag: "🇮🇱" },
 };
 
 const SAMPLE_PHRASES = [
@@ -53,8 +57,14 @@ const SAMPLE_PHRASES = [
   },
 ];
 
-export default function MultiDeviceRoom({ session, participant, onLeave }) {
+export default function MultiDeviceRoom({ session, participant, participantToken, account, onLeave }) {
   const [socketStatus, setSocketStatus] = useState("connecting");
+  const [notice, setNotice] = useState("");
+  const [editor, setEditor] = useState(null);
+  const [roomState, setRoomState] = useState(() => ({ options: { ...defaultRoomOptions, ...session.roomOptions }, glossary: [], active: true }));
+  const isHost = Boolean(account?.accessToken && account.id === session.creatorUserId);
+  const stateRef = useRef(roomState);
+
   const [participants, setParticipants] = useState([]);
   const [messages, setMessages] = useState([]);
   const [inputText, setInputText] = useState("");
@@ -77,6 +87,25 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
   ).toLowerCase();
   const myLanguageCodeRef = useRef(myLanguageCode);
   const myMeta = LANGUAGE_META[myLanguageCode] || LANGUAGE_META.en;
+
+  const applyRoomState = state => {
+    const options = { ...defaultRoomOptions, ...state.options };
+    const next = { options, glossary: state.glossary || [], active: state.active };
+    if (!next.active || !options.external_processing) recognitionRef.current?.abort();
+    stateRef.current = next;
+    setRoomState(next);
+  };
+
+  const applyCorrection = update => {
+    setMessages(previous => previous.map(msg => {
+      if (msg.id !== update.interpretationId || (msg.revision || 0) > update.revision) return msg;
+      if (msg.targetLanguage !== update.targetLanguage) return { ...msg, revision: update.revision };
+      return {
+        ...msg, text: update.translation, textLanguage: update.targetLanguage, revision: update.revision,
+        comparison: update.comparison, corrected: true, missing: false,
+      };
+    }));
+  };
 
   const handleLanguageSwitch = (nextLang) => {
     const normalized = (nextLang || "en").toLowerCase();
@@ -108,26 +137,33 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
   // Speech synthesis for received translations
   const speakText = (text, langCode, msgId = null) => {
     if (!text || !window.speechSynthesis) return;
+    setNotice("");
 
     window.speechSynthesis.cancel();
 
-    const voiceCode = LANGUAGE_META[langCode]?.voiceCode || "en-US";
+    const voiceCode = SPEECH_LANGUAGE_CODES[langCode] || "en-US";
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = voiceCode;
     utterance.rate = 0.95;
 
-    const voices = window.speechSynthesis.getVoices();
-    const voice =
-      voices.find((v) => v.lang === voiceCode) ||
-      voices.find((v) => v.lang && v.lang.startsWith(langCode));
+    const allVoices = window.speechSynthesis.getVoices();
+    const voices = stateRef.current.options.external_processing ? allVoices : allVoices.filter(voice => voice.localService);
+    const voice = findSpeechVoice(voices, langCode);
 
-    if (voice) {
-      utterance.voice = voice;
+    if (!voice) {
+      setNotice("A voice for this language is unavailable. You can use the written translation.");
+      return;
     }
+    utterance.voice = voice;
 
     if (msgId) setSpeakingId(msgId);
     utterance.onend = () => setSpeakingId(null);
-    utterance.onerror = () => setSpeakingId(null);
+    utterance.onerror = event => {
+      setSpeakingId(null);
+      if (event.error !== "canceled" && event.error !== "interrupted") {
+        setNotice("The browser could not play the selected voice.");
+      }
+    };
 
     window.speechSynthesis.speak(utterance);
   };
@@ -141,45 +177,46 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
     let retryCount = 0;
     let socket = null;
 
+    const replaceHistory = history => {
+      if (!Array.isArray(history)) return;
+      const languageCode = myLanguageCodeRef.current;
+      setMessages(history.map(item => {
+        const targetText = item.translations?.[languageCode] || item.translations?.[LANGUAGE_META[languageCode]?.name];
+        return {
+          id: item.id, sender: item.participantName || "Participant",
+          sourceLang: item.sourceLanguage || "auto", text: targetText || item.transcript,
+          textLanguage: targetText ? languageCode : item.sourceLanguage,
+          targetLanguage: languageCode, originalText: item.transcript, timestamp: item.createdAt,
+          isSelf: item.participantId === participant.id, risk: item.riskAnalysis,
+          saved: true, revision: item.revision, corrected: item.revision > 0,
+          missing: !targetText && item.sourceLanguage !== languageCode,
+        };
+      }));
+    };
+
     const connect = () => {
       if (!isSubscribed) return;
       setSocketStatus("connecting");
 
       socket = createSessionWebSocket(session.sessionCode, participant.id, {
-        onOpen: () => {
-          if (!isSubscribed) return;
-          retryCount = 0;
-          setSocketStatus("connected");
-        },
-        onMessage: (event) => {
+        credential: participantToken,
+        onMessage: event => {
           if (!isSubscribed) return;
           try {
             const data = JSON.parse(event.data);
-
             if (data.type === "session_connected") {
-              if (data.activeParticipants) {
-                setParticipants(data.activeParticipants);
-              }
-              if (Array.isArray(data.history) && data.history.length > 0) {
-                const languageCode = myLanguageCodeRef.current;
-                const formattedHistory = data.history.map((item) => {
-                  const targetText =
-                    item.translations?.[languageCode] ||
-                    item.translations?.[LANGUAGE_META[languageCode]?.name] ||
-                    item.transcript;
-                  return {
-                    id: item.id || Math.random().toString(),
-                    sender: item.participantName || "Participant",
-                    sourceLang: item.sourceLanguage || "en",
-                    text: targetText,
-                    originalText: item.transcript,
-                    timestamp: item.createdAt || new Date().toISOString(),
-                    isSelf: item.participantId === participant.id,
-                    risk: item.riskAnalysis,
-                  };
-                });
-                setMessages(formattedHistory);
-              }
+              retryCount = 0;
+              setSocketStatus("connected");
+              if (data.roomState) applyRoomState(data.roomState);
+              if (data.activeParticipants) setParticipants(data.activeParticipants);
+              replaceHistory(data.history);
+            } else if (data.type === "room_settings") {
+              applyRoomState(data);
+              replaceHistory(data.history);
+            } else if (data.type === "interpretation_corrected") {
+              applyCorrection(data);
+            } else if (data.type === "error") {
+              setNotice("That room action could not be completed. Try again.");
             } else if (data.type === "participant_joined") {
               if (data.activeParticipants) {
                 setParticipants(data.activeParticipants);
@@ -192,45 +229,39 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
               if (data.activeParticipants) {
                 setParticipants(data.activeParticipants);
               }
-            } else if (data.type === "translation_unavailable") {
-              const targetName = LANGUAGE_META[data.targetLanguage]?.name || data.targetLanguage;
-              setMessages((prev) => [
-                ...prev,
-                {
-                  id: `translation-unavailable-${Date.now()}`,
-                  isNotice: true,
-                  text: `Translation to ${targetName} is unavailable. The original text was not shown as a translation.`,
-                },
-              ]);
-            } else if (data.type === "interpretation_received") {
+            } else if (data.type === "interpretation_received" || data.type === "translation_unavailable") {
               const isFromMe = data.from?.participantId === participant.id;
               const newMsg = {
-                id: data.interpretationId || Math.random().toString(),
+                id: data.interpretationId,
                 sender: data.from?.participantName || "Participant",
                 sourceLang: data.from?.sourceLanguage || "auto",
                 text: data.translation || data.originalTranscript,
+                textLanguage: data.translation ? data.targetLanguage : data.from?.sourceLanguage,
+                targetLanguage: data.targetLanguage,
                 originalText: data.originalTranscript,
-                timestamp: data.timestamp || new Date().toISOString(),
-                isSelf: isFromMe,
-                risk: data.riskAnalysis,
+                timestamp: data.timestamp,
+                isSelf: isFromMe, risk: data.riskAnalysis,
+                saved: data.saved, revision: data.revision, comparison: data.comparison,
+                missing: !data.translation,
               };
-
-              setMessages((prev) => [...prev, newMsg]);
-
-              if (autoTtsRef.current && !isFromMe) {
-                speakText(newMsg.text, myLanguageCodeRef.current, newMsg.id);
-              }
+              setMessages(previous => [...previous.filter(msg => msg.id !== newMsg.id), newMsg]);
+              if (data.translation && autoTtsRef.current && !isFromMe) speakText(newMsg.text, newMsg.textLanguage, newMsg.id);
             }
-          } catch (err) {
-            console.error("Session socket message error:", err);
+          } catch {
+            setNotice("A room update could not be displayed.");
           }
         },
         onError: () => {
           if (!isSubscribed) return;
           setSocketStatus("error");
         },
-        onClose: () => {
+        onClose: event => {
           if (!isSubscribed) return;
+          if (event.code === 1008) {
+            setSocketStatus("error");
+            setNotice("Room access is unavailable. Join again if the room is still active.");
+            return;
+          }
           setSocketStatus("connecting");
           const delay = Math.min(30000, 1000 * 2 ** retryCount);
           retryCount = Math.min(retryCount + 1, 5);
@@ -244,7 +275,7 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
       socketRef.current = socket;
     };
 
-    connect();
+    reconnectTimer = setTimeout(connect, 0);
 
     // Keepalive ping every 25 seconds
     const pingInterval = setInterval(() => {
@@ -260,17 +291,21 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       const activeSocket = socketRef.current;
       socketRef.current = null;
-      if (activeSocket?.readyState === WebSocket.OPEN || activeSocket?.readyState === WebSocket.CONNECTING) {
-        activeSocket.close();
-      }
+      if (activeSocket?.readyState === WebSocket.OPEN) activeSocket.close();
+      if (activeSocket?.readyState === WebSocket.CONNECTING) activeSocket.onopen = () => activeSocket.close();
+      recognitionRef.current?.abort();
     };
-  }, [session?.sessionCode, participant?.id]);
+  }, [session?.sessionCode, participant?.id, participantToken]);
 
   // Setup Web Speech Recognition for live microphone input
   const toggleSpeechRecognition = () => {
+    if (!stateRef.current.options.external_processing) {
+      setNotice("Online speech recognition is off for this room. Enter text instead.");
+      return;
+    }
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRecognition) {
-      alert("Speech recognition is not supported in this browser. Please type or choose a quick diplomatic phrase below.");
+      setNotice("Speech recognition is unavailable. Enter text instead.");
       return;
     }
 
@@ -286,7 +321,7 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
       const recognition = new SpeechRecognition();
       recognition.continuous = false;
       recognition.interimResults = true;
-      recognition.lang = myMeta.voiceCode || "en-US";
+      recognition.lang = SPEECH_LANGUAGE_CODES[myLanguageCode] || "en-US";
 
       recognition.onstart = () => {
         setIsListening(true);
@@ -301,7 +336,7 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
       };
 
       recognition.onerror = (err) => {
-        console.warn("Speech recognition error:", err);
+        if (err.error !== "aborted") setNotice("Speech recognition stopped. Check microphone permission or enter text.");
         setIsListening(false);
       };
 
@@ -311,8 +346,8 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
 
       recognitionRef.current = recognition;
       recognition.start();
-    } catch (err) {
-      console.error("Failed to start speech recognition:", err);
+    } catch {
+      setNotice("Speech recognition could not start. Enter text instead.");
       setIsListening(false);
     }
   };
@@ -321,36 +356,28 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
     const textToSend = (customText || inputText).trim();
     if (!textToSend) return;
 
-    if (!socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) {
-      alert("Connecting to session server, please wait a moment...");
+    if (!roomState.active || socketStatus !== "connected" || socketRef.current?.readyState !== WebSocket.OPEN) {
+      setNotice("The room is unavailable. Wait for the connection before sending.");
       return;
     }
-
-    // Compute basic risk indicator for sensitive terms
-    const lowered = textToSend.toLowerCase();
-    const isHighRisk = ["nuclear", "sanction", "war", "tariff", "threat"].some((w) =>
-      lowered.includes(w)
-    );
-    const riskAnalysis = isHighRisk
-      ? { risk_level: "medium-high", score: 0.7, notes: ["Sensitive terminology detected"] }
-      : { risk_level: "low", score: 0.1, notes: [] };
-
-    const payload = {
-      type: "interpretation",
-      transcript: textToSend,
-      sourceLanguage: myLanguageCode,
-      risk_analysis: riskAnalysis,
-    };
+    if (textToSend.length > 4500) {
+      setNotice("Enter a statement of up to 4,500 characters.");
+      return;
+    }
+    setNotice("");
+    const payload = { type: "interpretation", transcript: textToSend, sourceLanguage: myLanguageCode };
 
     socketRef.current.send(JSON.stringify(payload));
     setInputText("");
   };
 
-  const copySessionCode = () => {
-    if (session?.sessionCode) {
-      navigator.clipboard.writeText(session.sessionCode);
+  const copySessionCode = async () => {
+    try {
+      await navigator.clipboard.writeText(session.sessionCode);
       setCopiedCode(true);
       setTimeout(() => setCopiedCode(false), 2000);
+    } catch {
+      setNotice("Copy the session code shown in the room header.");
     }
   };
 
@@ -369,11 +396,11 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
           justify-content: space-between;
           align-items: center;
           gap: 16px;
-          background: linear-gradient(135deg, #072f59 0%, #0d4680 100%);
+          background: var(--dip-action);
           color: white;
           padding: 20px 24px;
           border-radius: 16px;
-          box-shadow: 0 8px 24px rgba(7, 47, 89, 0.18);
+          box-shadow: 0 8px 24px rgba(41, 37, 31, 0.18);
         }
         .room-title-area h2 {
           margin: 0;
@@ -385,6 +412,7 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
         }
         .room-meta {
           display: flex;
+          flex-wrap: wrap;
           align-items: center;
           gap: 12px;
           margin-top: 6px;
@@ -427,18 +455,18 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
         }
         .room-grid {
           display: grid;
-          grid-template-columns: 280px 1fr;
+          grid-template-columns: 280px minmax(0, 1fr);
           gap: 20px;
           margin-top: 20px;
         }
         @media (max-width: 900px) {
           .room-grid {
-            grid-template-columns: 1fr;
+            grid-template-columns: minmax(0, 1fr);
           }
         }
         .participants-sidebar {
-          background: white;
-          border: 1px solid #d9e6f3;
+          background: var(--dip-paper);
+          border: 1px solid var(--dip-rule);
           border-radius: 14px;
           padding: 18px;
           box-shadow: 0 4px 12px rgba(0,0,0,0.03);
@@ -448,14 +476,14 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
           font-size: 15px;
           font-weight: 700;
           margin: 0 0 14px 0;
-          color: #0d3660;
+          color: var(--dip-ink);
           display: flex;
           justify-content: space-between;
           align-items: center;
         }
         .participant-badge-count {
-          background: #eef6ff;
-          color: #1765b5;
+          background: var(--dip-news-ground);
+          color: var(--dip-action);
           font-size: 12px;
           padding: 2px 8px;
           border-radius: 12px;
@@ -474,12 +502,12 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
           gap: 10px;
           padding: 10px 12px;
           border-radius: 10px;
-          background: #f8fafc;
-          border: 1px solid #edf2f7;
+          background: var(--dip-ground);
+          border: 1px solid var(--dip-ground);
         }
         .participant-item.is-me {
-          background: #eef6ff;
-          border-color: #bfdbfe;
+          background: var(--dip-news-ground);
+          border-color: var(--dip-rule);
         }
         .participant-flag {
           font-size: 20px;
@@ -491,40 +519,40 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
         .participant-name {
           font-size: 14px;
           font-weight: 600;
-          color: #1a202c;
+          color: var(--dip-ink);
           white-space: nowrap;
           overflow: hidden;
           text-overflow: ellipsis;
         }
         .participant-lang {
           font-size: 12px;
-          color: #718096;
+          color: var(--dip-muted);
         }
         .room-main-panel {
           display: flex;
           flex-direction: column;
-          background: white;
-          border: 1px solid #d9e6f3;
+          background: var(--dip-paper);
+          border: 1px solid var(--dip-rule);
           border-radius: 14px;
           box-shadow: 0 4px 12px rgba(0,0,0,0.03);
           min-height: 520px;
         }
         .feed-header {
           padding: 14px 20px;
-          border-bottom: 1px solid #edf2f7;
+          border-bottom: 1px solid var(--dip-ground);
           display: flex;
           justify-content: space-between;
           align-items: center;
-          background: #fcfdfe;
+          background: var(--dip-paper);
           border-top-left-radius: 14px;
           border-top-right-radius: 14px;
         }
         .feed-info {
           font-size: 13px;
-          color: #4a5568;
+          color: var(--dip-muted);
         }
         .feed-info strong {
-          color: #072f59;
+          color: var(--dip-ink);
         }
         .feed-container {
           flex: 1;
@@ -534,7 +562,7 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
           display: flex;
           flex-direction: column;
           gap: 16px;
-          background: #fbfcfe;
+          background: var(--dip-paper);
         }
         .message-bubble {
           max-width: 85%;
@@ -555,13 +583,13 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
         }
         .message-bubble.incoming {
           align-self: flex-start;
-          background: white;
-          border: 1px solid #e2e8f0;
+          background: var(--dip-paper);
+          border: 1px solid var(--dip-rule);
         }
         .message-bubble.outgoing {
           align-self: flex-end;
-          background: #eef6ff;
-          border: 1px solid #bfdbfe;
+          background: var(--dip-news-ground);
+          border: 1px solid var(--dip-rule);
         }
         .msg-top {
           display: flex;
@@ -573,27 +601,27 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
         .msg-sender {
           font-weight: 700;
           font-size: 13px;
-          color: #0f3d6b;
+          color: var(--dip-accent);
           display: flex;
           align-items: center;
           gap: 6px;
         }
         .msg-time {
           font-size: 11px;
-          color: #a0aec0;
+          color: var(--dip-muted);
         }
         .msg-text {
           font-size: 16px;
           line-height: 1.5;
-          color: #1a202c;
+          color: var(--dip-ink);
           font-weight: 500;
         }
         .msg-original {
           margin-top: 6px;
           font-size: 12px;
-          color: #718096;
+          color: var(--dip-muted);
           font-style: italic;
-          border-top: 1px dashed #e2e8f0;
+          border-top: 1px dashed var(--dip-rule);
           padding-top: 4px;
         }
         .msg-footer {
@@ -609,10 +637,10 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
           font-size: 14px;
           padding: 2px 6px;
           border-radius: 4px;
-          color: #2b6cb0;
+          color: var(--dip-accent);
         }
         .btn-speak:hover {
-          background: #edf2f7;
+          background: var(--dip-ground);
         }
         .risk-badge {
           font-size: 10px;
@@ -631,8 +659,8 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
         }
         .room-controls {
           padding: 16px 20px;
-          border-top: 1px solid #edf2f7;
-          background: white;
+          border-top: 1px solid var(--dip-ground);
+          background: var(--dip-paper);
           border-bottom-left-radius: 14px;
           border-bottom-right-radius: 14px;
         }
@@ -645,18 +673,18 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
         }
         .quick-chip {
           padding: 6px 12px;
-          background: #edf2f7;
-          border: 1px solid #e2e8f0;
+          background: var(--dip-ground);
+          border: 1px solid var(--dip-rule);
           border-radius: 20px;
           font-size: 12px;
-          color: #4a5568;
+          color: var(--dip-muted);
           white-space: nowrap;
           cursor: pointer;
           transition: all 0.2s;
         }
         .quick-chip:hover {
-          background: #e2e8f0;
-          color: #1a202c;
+          background: var(--dip-rule);
+          color: var(--dip-ink);
         }
         .input-row {
           display: flex;
@@ -665,6 +693,7 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
         }
         .room-input {
           flex: 1;
+          min-width: 0;
           padding: 12px 16px;
           border: 1px solid #cbd5e0;
           border-radius: 10px;
@@ -672,16 +701,17 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
           outline: none;
         }
         .room-input:focus {
-          border-color: #3182ce;
+          border-color: var(--dip-accent);
           box-shadow: 0 0 0 3px rgba(49, 130, 206, 0.15);
         }
         .btn-mic {
           width: 46px;
+          flex: 0 0 46px;
           height: 46px;
           border-radius: 50%;
           border: 0;
-          background: #edf2f7;
-          color: #2d3748;
+          background: var(--dip-ground);
+          color: var(--dip-ink);
           font-size: 20px;
           display: flex;
           align-items: center;
@@ -696,7 +726,7 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
         }
         .btn-send {
           padding: 12px 22px;
-          background: #1765b5;
+          background: var(--dip-action);
           color: white;
           border: 0;
           border-radius: 10px;
@@ -706,7 +736,15 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
           transition: background 0.2s;
         }
         .btn-send:hover {
-          background: #0f4f91;
+          background: var(--dip-action-hover);
+        }
+        @media (max-width: 550px) {
+          .multi-device-room { padding-inline: 12px; }
+          .room-header { padding-inline: 12px; }
+          .room-controls { padding-inline: 10px; }
+          .input-row { flex-wrap: wrap; }
+          .room-input { flex-basis: calc(100% - 56px); }
+          .quick-chip { min-width: 0; max-width: 100%; white-space: normal; }
         }
         @keyframes pulse {
           0% { transform: scale(1); box-shadow: 0 0 0 0 rgba(229, 62, 62, 0.7); }
@@ -723,7 +761,7 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
           z-index: 10000;
         }
         .share-modal {
-          background: white;
+          background: var(--dip-paper);
           border-radius: 16px;
           padding: 28px;
           width: min(440px, 92%);
@@ -734,7 +772,7 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
           max-width: 220px;
           margin: 16px auto;
           border-radius: 8px;
-          border: 1px solid #e2e8f0;
+          border: 1px solid var(--dip-rule);
         }
       `}</style>
 
@@ -770,6 +808,25 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
           </button>
         </div>
       </div>
+
+      {notice && <p className="dip-status" role="status">{notice}</p>}
+      <RoomTools
+        code={session.sessionCode}
+        token={account?.accessToken}
+        participantToken={participantToken}
+        state={roomState}
+        isHost={isHost}
+        onState={applyRoomState}
+        language={myLanguageCode}
+      />
+      {editor && <TranslationEditor
+        key={editor.id}
+        code={session.sessionCode}
+        token={account?.accessToken}
+        statement={editor}
+        onClose={() => setEditor(null)}
+        onSaved={update => { applyCorrection(update); setEditor(null); setNotice("Translation corrected."); }}
+      />}
 
       {/* Main Grid */}
       <div className="room-grid">
@@ -811,7 +868,7 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
             )}
           </ul>
 
-          <div style={{ marginTop: 24, paddingTop: 16, borderTop: "1px solid #edf2f7" }}>
+          <div style={{ marginTop: 24, paddingTop: 16, borderTop: "1px solid var(--dip-ground)" }}>
             <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, cursor: "pointer" }}>
               <input
                 type="checkbox"
@@ -822,7 +879,7 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
             </label>
 
             <div style={{ marginTop: 14 }}>
-              <div style={{ fontSize: 12, fontWeight: 700, color: "#4a5568", marginBottom: 8 }}>Listening / Output Language</div>
+              <div style={{ fontSize: 12, fontWeight: 700, color: "var(--dip-muted)", marginBottom: 8 }}>Listening / Output Language</div>
               <select
                 value={selectedOutputLanguage}
                 onChange={(e) => handleLanguageSwitch(e.target.value)}
@@ -846,32 +903,24 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
 
           <div className="feed-container">
             {messages.length === 0 ? (
-              <div style={{ margin: "auto", textAlign: "center", color: "#a0aec0" }}>
+              <div style={{ margin: "auto", textAlign: "center", color: "var(--dip-muted)" }}>
                 <div style={{ fontSize: 40, marginBottom: 8 }}>🎙️</div>
-                <div style={{ fontWeight: 600, fontSize: 16, color: "#4a5568" }}>Room is ready for interpretation</div>
+                <div style={{ fontWeight: 600, fontSize: 16, color: "var(--dip-muted)" }}>Room is ready for interpretation</div>
                 <div style={{ fontSize: 13, marginTop: 4 }}>
                   Speak or choose a diplomatic phrase below to broadcast to all participants in real-time.
                 </div>
               </div>
             ) : (
               messages.map((msg) => {
-                if (msg.isNotice) {
-                  return (
-                    <div className="translation-unavailable" key={msg.id} role="status">
-                      {msg.text}
-                    </div>
-                  );
-                }
-
                 const sMeta = LANGUAGE_META[msg.sourceLang] || LANGUAGE_META.en;
                 const isSpeaking = speakingId === msg.id;
                 return (
-                  <div key={msg.id} className={`message-bubble ${msg.isSelf ? "outgoing" : "incoming"}`}>
+                  <div id={"room-statement-" + msg.id} key={msg.id} className={`message-bubble ${msg.isSelf ? "outgoing" : "incoming"}`}>
                     <div className="msg-top">
                       <div className="msg-sender">
                         <span>{sMeta.flag}</span>
                         <span>{msg.sender}</span>
-                        <span style={{ fontSize: 11, fontWeight: "normal", color: "#718096" }}>
+                        <span style={{ fontSize: 11, fontWeight: "normal", color: "var(--dip-muted)" }}>
                           ({sMeta.name})
                         </span>
                       </div>
@@ -880,22 +929,41 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
                       </div>
                     </div>
 
-                    <div className="msg-text">{msg.text}</div>
+                    <div
+                      className="msg-text"
+                      dir={RTL_LANGUAGE_CODES.has(msg.textLanguage) ? "rtl" : "auto"}
+                      lang={msg.textLanguage}
+                    >
+                      {msg.text}
+                    </div>
 
                     {msg.originalText && msg.originalText !== msg.text && (
                       <div className="msg-original">
-                        Original: "{msg.originalText}"
+                        Original: <bdi lang={msg.sourceLang}>{msg.originalText}</bdi>
                       </div>
                     )}
 
+                    {msg.missing && <p className="dip-feed-date">Translation unavailable. Original statement shown.</p>}
+                    {msg.corrected && <p className="dip-feed-date">Reviewed translation</p>}
+                    {msg.comparison?.flagged && (
+                      <p className="dip-status" role="status">
+                        Check this translation.
+                        {msg.comparison.missingNumbers.length > 0 && " Original only: " + msg.comparison.missingNumbers.join(", ") + "."}
+                        {msg.comparison.addedNumbers.length > 0 && " Translation only: " + msg.comparison.addedNumbers.join(", ") + "."}
+                        {msg.comparison.missingTerms?.length > 0 && " Check approved terms: " + msg.comparison.missingTerms.join(", ") + "."}
+                        {Object.keys(msg.comparison.sourceModality || {}).length > 0 && " Wording may change the level of commitment."}
+                      </p>
+                    )}
                     <div className="msg-footer">
                       <button
                         className="btn-speak"
-                        onClick={() => speakText(msg.text, myLanguageCode, msg.id)}
+                        onClick={() => speakText(msg.text, msg.textLanguage, msg.id)}
                         title="Play translation"
                       >
                         {isSpeaking ? "🔊 Playing..." : "▶ Speak"}
                       </button>
+
+                      {isHost && msg.saved && <button type="button" className="dip-text-link" onClick={() => setEditor(msg)}>Correct translation</button>}
 
                       {msg.risk?.risk_level && msg.risk.risk_level !== "low" && (
                         <span className="risk-badge high">⚠️ Flagged</span>
@@ -911,7 +979,7 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
           {/* Quick diplomatic phrases */}
           <div className="room-controls">
             <div className="quick-chips">
-              <span style={{ fontSize: 12, fontWeight: 700, color: "#718096", alignSelf: "center" }}>
+              <span style={{ fontSize: 12, fontWeight: 700, color: "var(--dip-muted)", alignSelf: "center" }}>
                 Quick Broadcast:
               </span>
               {SAMPLE_PHRASES.map((phrase, idx) => {
@@ -933,6 +1001,7 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
               <button
                 className={`btn-mic ${isListening ? "recording" : ""}`}
                 onClick={toggleSpeechRecognition}
+                disabled={!roomState.active || !roomState.options.external_processing}
                 title={isListening ? "Stop listening" : `Speak in ${myMeta.name}`}
               >
                 {isListening ? "⏹" : "🎙"}
@@ -941,6 +1010,9 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
               <input
                 type="text"
                 className="room-input"
+                aria-label="Statement to broadcast"
+                maxLength={4500}
+                dir="auto"
                 placeholder={`Speak or type in ${myMeta.name}...`}
                 value={inputText}
                 onChange={(e) => setInputText(e.target.value)}
@@ -961,8 +1033,8 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
       {showShareModal && (
         <div className="modal-overlay" onClick={() => setShowShareModal(false)}>
           <div className="share-modal" onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ margin: 0, color: "#072f59" }}>Join This Session</h3>
-            <p style={{ color: "#718096", fontSize: 14 }}>
+            <h3 style={{ margin: 0, color: "var(--dip-ink)" }}>Join This Session</h3>
+            <p style={{ color: "var(--dip-muted)", fontSize: 14 }}>
               Other participants can scan this QR code or enter the code to join.
             </p>
 
@@ -984,7 +1056,7 @@ export default function MultiDeviceRoom({ session, participant, onLeave }) {
               </button>
               <button
                 className="btn-header"
-                style={{ background: "#edf2f7", color: "#4a5568" }}
+                style={{ background: "var(--dip-ground)", color: "var(--dip-muted)" }}
                 onClick={() => setShowShareModal(false)}
               >
                 Close

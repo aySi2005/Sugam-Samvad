@@ -1,22 +1,28 @@
 
 import { WS_BASE } from "../config";
 
-const TOKEN = "diplomai-test-123";
-
 export function createWebSocket({
+  credential,
   onOpen,
   onMessage,
   onError,
   onClose,
 }) {
   const socket = new WebSocket(
-    `${WS_BASE}/ws?token=${TOKEN}`
+    `${WS_BASE}/ws`
   );
 
   socket.binaryType = "arraybuffer";
 
-  socket.onopen = onOpen;
-  socket.onmessage = onMessage;
+  socket.onopen = () => socket.send(JSON.stringify({ type: "authenticate", credential }));
+  socket.onmessage = event => {
+    if (typeof event.data === "string") {
+      try {
+        if (JSON.parse(event.data).type === "connection") onOpen?.();
+      } catch { /* The message handler handles malformed data. */ }
+    }
+    onMessage?.(event);
+  };
   socket.onerror = onError;
   socket.onclose = onClose;
 
@@ -27,6 +33,7 @@ export function createSessionWebSocket(
   sessionCode,
   participantId,
   {
+    credential,
     onOpen,
     onMessage,
     onError,
@@ -38,7 +45,10 @@ export function createSessionWebSocket(
 
   const socket = new WebSocket(wsUrl);
 
-  socket.onopen = onOpen;
+  socket.onopen = () => {
+    socket.send(JSON.stringify({ type: "authenticate", credential }));
+    onOpen?.();
+  };
   socket.onmessage = onMessage;
   socket.onerror = onError;
   socket.onclose = onClose;

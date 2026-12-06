@@ -3,34 +3,11 @@ import time
 import wave
 from pathlib import Path
 
+from app.services.languages import LANGUAGE_NAMES
 from app.services.transcription import transcribe_audio
 from app.services.translation import translate_text
 
-LANGUAGES = [
-    "English",
-    "Hindi",
-    "French",
-    "Arabic",
-    "Spanish",
-    "Russian",
-    "Italian",
-    "Japanese",
-    "German",
-    "Hebrew",
-]
-
-LANGUAGE_NAMES = {
-    "en": "English",
-    "hi": "Hindi",
-    "fr": "French",
-    "ar": "Arabic",
-    "es": "Spanish",
-    "ru": "Russian",
-    "it": "Italian",
-    "ja": "Japanese",
-    "de": "German",
-    "he": "Hebrew",
-}
+LANGUAGES = list(LANGUAGE_NAMES.values())
 
 SAMPLE_RATE = 16000
 MIN_AUDIO_SECONDS = 0.35

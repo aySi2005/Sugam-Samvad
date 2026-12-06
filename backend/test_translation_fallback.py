@@ -45,3 +45,17 @@ def test_translation_failure_does_not_return_source_as_translation(monkeypatch):
     result = translation.translate_text("Hello there", "Hindi", "en")
 
     assert result == ""
+
+
+def test_auto_source_does_not_assume_latin_text_is_english(monkeypatch):
+    class Google:
+        def __init__(self, *, source, target):
+            assert source == "auto"
+            assert target == "en"
+
+        def translate(self, _text):
+            return "Welcome to the meeting."
+
+    monkeypatch.setattr(translation, "GoogleTranslator", Google)
+
+    assert translation.translate_text("Bienvenue à la réunion.", "en") == "Welcome to the meeting."

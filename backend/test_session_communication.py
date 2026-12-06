@@ -2,8 +2,17 @@ import asyncio
 import json
 
 from fastapi import WebSocketDisconnect
+import pytest
 
-from app.services import session_websocket
+from app.services import meeting_workspace, session_websocket
+
+
+@pytest.fixture(autouse=True)
+def room_settings(monkeypatch):
+    monkeypatch.setattr(meeting_workspace, "room_state", lambda _id: {
+        "options": meeting_workspace.ROOM_DEFAULTS, "glossary": [], "active": True,
+    })
+    monkeypatch.setattr(meeting_workspace, "prune_expired", lambda _id: None)
 
 
 class FakeWebSocket:
@@ -113,8 +122,8 @@ def test_translate_for_session_uses_active_target_languages(monkeypatch):
     manager = session_websocket.SessionConnectionManager()
     manager.active_connections[12] = {1: object(), 2: object()}
     manager.participant_map = {
-        1: (12, {"language": "en"}),
-        2: (12, {"language": "hi"}),
+        1: (12, {"name": "Sender", "language": "en"}),
+        2: (12, {"name": "Listener", "language": "hi"}),
     }
     monkeypatch.setattr(session_websocket, "connection_manager", manager)
     translated_targets = []

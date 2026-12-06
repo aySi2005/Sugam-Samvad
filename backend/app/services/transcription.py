@@ -3,6 +3,8 @@ import time
 
 from dotenv import load_dotenv
 
+from app.services.languages import LANGUAGE_CODES
+
 load_dotenv()
 
 try:
@@ -114,17 +116,18 @@ def _groq_transcribe(audio_path: str, language: str = "auto"):
         with open(audio_path, "rb") as audio_file:
             response = _groq_client.audio.transcriptions.create(
                 file=(os.path.basename(audio_path), audio_file, "audio/wav"),
-                model="distil-whisper-large-v3-en",
+                model="whisper-large-v3-turbo",
                 language=None if language == "auto" else language,
-                response_format="json",
+                response_format="verbose_json",
             )
 
         transcript = getattr(response, "text", "") or ""
-        if transcript:
+        if transcript.strip():
+            reported_language = (getattr(response, "language", None) or language).lower()
             return {
                 "text": transcript.strip(),
-                "language": language,
-                "language_probability": 0.75,
+                "language": LANGUAGE_CODES.get(reported_language, reported_language),
+                "language_probability": 0.0,
             }
     except Exception as exc:  # pragma: no cover
         print(f"⚠️ Groq transcription failed: {exc}")
@@ -161,7 +164,6 @@ def transcribe_audio(
             print("⚠️ No transcription backend available; returning empty output.")
             return empty_result if with_metadata else ""
 
-        print("📝 TRANSCRIPT:", result["text"] or "No speech")
         print("🌐 Language:", result["language"])
         print("📊 Whisper language probability:", round(float(result.get("language_probability", 0.0) or 0.0), 3))
         print("⏱️ Processing time:", f"{time.time() - start_time:.2f}s")

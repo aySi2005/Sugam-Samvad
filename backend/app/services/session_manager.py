@@ -3,7 +3,7 @@ Session management for multi-device interpretation system.
 Handles session creation, participant management, and QR code generation.
 """
 
-import random
+import secrets
 import string
 import json
 import os
@@ -15,12 +15,13 @@ from io import BytesIO
 import base64
 
 from app.services import storage
+from app.services.meeting_workspace import digest_token
 
 
 def generate_session_code(length: int = 6) -> str:
     """Generate a unique session code (e.g., SS-ABC123)."""
     chars = string.ascii_uppercase + string.digits
-    code = ''.join(random.choices(chars, k=length))
+    code = ''.join(secrets.choice(chars) for _ in range(length))
     return f"SS-{code}"
 
 
@@ -53,6 +54,7 @@ def create_session(
     title: str | None = None,
     description: str | None = None,
     creator_user_id: int | None = None,
+    room_options: dict | None = None,
 ) -> dict:
     """
     Create a new interpretation session.
@@ -67,6 +69,7 @@ def create_session(
         creator_user_id=creator_user_id,
         title=title,
         description=description,
+        room_options=room_options,
     )
     
     # Generate QR code
@@ -80,6 +83,7 @@ def create_session(
         "creatorUserId": creator_user_id,
         "createdAt": datetime.now(timezone.utc).isoformat(),
         "qrCode": qr_code_data,
+        "roomOptions": room_options or {},
         "joinUrl": (
             f"{os.getenv('FRONTEND_URL', 'https://sugam-samvad.vercel.app').rstrip('/')}/join/{session_code}"
         ),
@@ -105,16 +109,19 @@ def join_session(
         return None
     
     # Add participant
+    participant_token = secrets.token_urlsafe(32)
     participant = storage.add_participant(
         interpretation_session_id=session["id"],
         participant_name=participant_name,
         participant_language=participant_language,
         user_id=user_id,
+        access_digest=digest_token(participant_token),
     )
     
     return {
         "session": session,
         "participant": participant,
+        "participantToken": participant_token,
     }
 
 

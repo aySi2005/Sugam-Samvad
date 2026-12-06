@@ -1,4 +1,8 @@
-import { API_BASE } from "../config";
+import { useState } from "react";
+import { portalRequest } from "../services/portalApi";
+import { saveDownload } from "../services/download";
+import { RTL_LANGUAGE_CODES } from "../data/portalData";
+import { portalLink } from "../services/portalRoutes";
 
 function WorkspaceDashboard({
   t,
@@ -19,6 +23,7 @@ function WorkspaceDashboard({
   setListeningLanguage,
   languageCodes,
   speaking,
+  speechError,
   stopSpeaking,
   liveTranscript,
   transcriptHistory,
@@ -32,19 +37,32 @@ function WorkspaceDashboard({
   riskClass,
   riskLabel,
   sessionHistory,
+  accessToken,
+  historyNotice,
+  guestMode,
 }) {
+  const [downloadNotice, setDownloadNotice] = useState("");
+  const downloadPdf = async sessionId => {
+    setDownloadNotice("");
+    try {
+      const pdf = await portalRequest("/api/sessions/" + sessionId + "/pdf", { token: accessToken, responseType: "blob" });
+      saveDownload(pdf, "meeting-" + sessionId + ".pdf");
+    } catch (error) {
+      setDownloadNotice(error.status === 401 ? "This workspace has expired." : "This transcript could not be downloaded.");
+    }
+  };
   return (
-    <main id="section-home" className="portal-width portal-main">
+    <div className="portal-width portal-main dip-live-dashboard">
       <section id="section-realtime" className="control-panel">
         <div className="control-column">
           <div className="control-heading">
-            <span className="control-icon">♩</span>
             <div>
               <h3>{t.speaker}</h3>
             </div>
           </div>
 
           <select
+            aria-label={t.speaker}
             value={selectedInputLanguage}
             onChange={event => changeInputLanguage(event.target.value)}
             className="gov-select"
@@ -64,12 +82,10 @@ function WorkspaceDashboard({
             className={`big-mic ${listening && !paused ? "recording" : ""}`}
             onClick={listening ? stopListening : startListening}
             aria-label={listening ? "Stop listening" : "Start listening"}
-            disabled={pausePending}
+            disabled={pausePending || (!connected && !listening)}
           >
-            {listening ? "■" : "🎙"}
+            {listening ? t.stop : t.start}
           </button>
-
-          <strong>{paused ? "Paused" : listening ? t.stop : t.start}</strong>
 
           <span>
             {pausePending
@@ -94,7 +110,6 @@ function WorkspaceDashboard({
 
         <div className="control-column">
           <div className="control-heading">
-            <span className="control-icon">◎</span>
             <div>
               <h3>
                 {t.target}
@@ -111,6 +126,7 @@ function WorkspaceDashboard({
                   selectedLanguages.includes(language) ? "selected" : ""
                 }`}
                 onClick={() => toggleLanguage(language)}
+                aria-pressed={selectedLanguages.includes(language)}
               >
                 {language}
 
@@ -125,8 +141,6 @@ function WorkspaceDashboard({
 
       <section className="listen-panel">
         <div className="listen-heading">
-          🔊
-
           <div>
             <h3>{t.listening}</h3>
 
@@ -137,6 +151,7 @@ function WorkspaceDashboard({
         </div>
 
         <select
+          aria-label={t.listening}
           value={listeningLanguage}
           onChange={event => setListeningLanguage(event.target.value)}
           className="gov-select listening-select"
@@ -151,7 +166,7 @@ function WorkspaceDashboard({
         <div className="speech-status">
           <span className={speaking ? "speaking-dot active" : "speaking-dot"} />
 
-          {speaking ? "Speaking" : "Not speaking"}
+          <span role="status">{speechError || (speaking ? "Speaking" : "Not speaking")}</span>
 
           {speaking && (
             <button className="stop-speech" onClick={stopSpeaking}>
@@ -165,7 +180,6 @@ function WorkspaceDashboard({
         <div className="government-card transcript-card">
           <div className="card-title-row">
             <div>
-              <span className="card-icon">▤</span>
               <h3>{t.transcript}</h3>
             </div>
 
@@ -183,10 +197,10 @@ function WorkspaceDashboard({
             }`}
           >
             {transcriptHistory.map((sentence, index) => (
-              <p key={`${sentence}-${index}`}>{sentence}</p>
+              <p key={`${sentence}-${index}`} dir="auto">{sentence}</p>
             ))}
 
-            {liveTranscript && <p className="live-transcript">{liveTranscript}</p>}
+            {liveTranscript && <p className="live-transcript" dir="auto">{liveTranscript}</p>}
 
             {!liveTranscript && transcriptHistory.length === 0 && (
               <p>{paused ? "Paused. No speech was detected." : listening ? "Listening..." : "Start listening to transcribe speech."}</p>
@@ -197,7 +211,6 @@ function WorkspaceDashboard({
         <div className="government-card">
           <div className="card-title-row">
             <div>
-              <span className="card-icon">▥</span>
               <h3>{t.source}</h3>
             </div>
           </div>
@@ -211,7 +224,6 @@ function WorkspaceDashboard({
         <div className="government-card">
           <div className="card-title-row">
             <div>
-              <span className="card-icon">◉</span>
               <h3>{t.connection}</h3>
             </div>
           </div>
@@ -222,14 +234,11 @@ function WorkspaceDashboard({
             <strong>{connected ? t.connected : t.disconnected}</strong>
           </div>
 
-          <p className="secure-text">Secure WebSocket Connection</p>
         </div>
       </section>
 
       <section id="section-diplomatic" className="government-card translations-panel">
         <div className="section-title">
-          <span className="card-icon">文</span>
-
           <div>
             <h3>{t.translations}</h3>
             <p>Simultaneous multilingual interpretation output</p>
@@ -256,11 +265,15 @@ function WorkspaceDashboard({
                       onClick={() => speakTranslation(item.text, code)}
                       aria-label={`Speak ${item.language} translation`}
                     >
-                      🔊
+                      Play
                     </button>
                   </div>
 
-                  <div className="translation-content">
+                  <div
+                    className="translation-content"
+                    lang={item.text ? code : "en"}
+                    dir={item.text && RTL_LANGUAGE_CODES.has(code) ? "rtl" : "ltr"}
+                  >
                     {item.text || "Translation will appear here..."}
                   </div>
                 </article>
@@ -271,12 +284,11 @@ function WorkspaceDashboard({
       </section>
 
       <section className="government-card session-history-panel">
+        {(historyNotice || downloadNotice) && <p className="dip-status" role="status">{downloadNotice || historyNotice}</p>}
         <div className="section-title">
-          <span className="card-icon">◫</span>
-
           <div>
             <h3>Session History</h3>
-            <p>Recent saved interpretation sessions for your account</p>
+            <p>{guestMode ? "Recent sessions in this guest workspace" : "Recent saved interpretation sessions for your account"}</p>
           </div>
         </div>
 
@@ -304,20 +316,20 @@ function WorkspaceDashboard({
                     <summary>View saved transcript</summary>
                     <div>
                       {session.segments.map(segment => (
-                        <p key={segment.id}>{segment.transcript}</p>
+                        <p key={segment.id} dir="auto">{segment.transcript}</p>
                       ))}
                     </div>
                   </details>
                 )}
 
                 {session.pdfAvailable && (
-                  <a
+                  <button
+                    type="button"
                     className="session-pdf-download"
-                    href={`${API_BASE}/api/sessions/${session.id}/pdf?user_id=${session.userId}`}
-                    download={`meeting-${session.id}.pdf`}
+                    onClick={() => downloadPdf(session.id)}
                   >
                     Download PDF
-                  </a>
+                  </button>
                 )}
               </article>
             ))}
@@ -325,14 +337,12 @@ function WorkspaceDashboard({
         )}
       </section>
 
-      <section id="section-risk" className="risk-panel">
+      {riskAnalysis && <section id="section-risk" className="risk-panel">
         <div className="risk-header">
           <div className="risk-title">
-            <span className="warning-icon">!</span>
-
             <div>
               <h3>{t.riskTitle}</h3>
-              <p>AI-assisted analysis of the latest finalized statement</p>
+              <p>Rule-based assessment of the last finalized statement.</p>
             </div>
           </div>
 
@@ -350,26 +360,27 @@ function WorkspaceDashboard({
 
           <div>
             <span>Ambiguity</span>
-            <strong>{riskAnalysis.ambiguity ? "Detected" : "None detected"}</strong>
+            <strong>{riskAnalysis.ambiguity ? "Flagged" : "No finding"}</strong>
           </div>
 
           <div>
             <span>Uncertainty</span>
-            <strong>{riskAnalysis.uncertainty ? "Detected" : "None detected"}</strong>
+            <strong>{riskAnalysis.uncertainty ? "Flagged" : "No finding"}</strong>
           </div>
 
           <div>
             <span>Attribution Risk</span>
-            <strong>{riskAnalysis.attribution_risk ? "Detected" : "None detected"}</strong>
+            <strong>{riskAnalysis.attribution_risk ? "Flagged" : "No finding"}</strong>
           </div>
 
           <div>
             <span>Escalatory Language</span>
-            <strong>{riskAnalysis.escalatory_language ? "Detected" : "None detected"}</strong>
+            <strong>{riskAnalysis.escalatory_language ? "Flagged" : "No finding"}</strong>
           </div>
         </div>
-      </section>
-    </main>
+        <a className="dip-text-link" href={portalLink("analysis")}>Open statement analysis</a>
+      </section>}
+    </div>
   );
 }
 

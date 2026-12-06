@@ -1,9 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import ConnectionLoader from "./components/ConnectionLoader";
 import LoginPage from "./components/LoginPage";
 import PortalWorkspace from "./components/PortalWorkspace.jsx";
 import SessionHome from "./components/SessionHome";
 import MultiDeviceRoom from "./components/MultiDeviceRoom";
+import WorkspaceDashboard from "./components/WorkspaceDashboard";
+import AmbiguityDashboard from "./components/AmbiguityDashboard";
+import { AboutPortal, AnnouncementDetails, DiplomaticHome, DiplomaticUpdates } from "./components/DiplomaticPages";
+import { portalLink, readPortalRoute } from "./services/portalRoutes";
 import {
   INPUT_LANGUAGE_NAMES as inputLanguageNames,
   LANGUAGES as languages,
@@ -12,33 +15,41 @@ import {
   PORTAL_TEXT as portalText,
 } from "./data/portalData";
 import { useSpeechSynthesis } from "./hooks/useSpeechSynthesis";
+import { useGuestWorkspace } from "./hooks/useGuestWorkspace";
 import { createWebSocket } from "./services/websocket";
 import "./App.css";
-import { API_BASE } from "./config";
+import { portalRequest } from "./services/portalApi";
+import DeviceCheck from "./components/DeviceCheck";
+import PageHero from "./components/PageHero";
+import WorkspaceStatus from "./components/WorkspaceStatus";
 
 
 
 function App() {
   const [loggedUser, setLoggedUser] = useState(() => {
-    const savedUser = localStorage.getItem("sugamSamvadUser");
-    return savedUser ? JSON.parse(savedUser) : null;
+    try {
+      const savedUser = JSON.parse(localStorage.getItem("sugamSamvadUser"));
+      return typeof savedUser?.accessToken === "string" && savedUser.accessToken ? savedUser : null;
+    } catch {
+      return null;
+    }
   });
   const [listening, setListening] = useState(false);
   const [paused, setPaused] = useState(false);
   const [pausePending, setPausePending] = useState(false);
   const [connected, setConnected] = useState(false);
-  const [backendStatus, setBackendStatus] = useState("connecting");
+  const [liveNotice, setLiveNotice] = useState("");
+  const [historyNotice, setHistoryNotice] = useState("");
 
-  const [activeSection, setActiveSection] = useState("home");
+  const [route, setRoute] = useState(readPortalRoute);
+  const [analysisRevision, setAnalysisRevision] = useState(0);
   const [activeSession, setActiveSession] = useState(null);
-  const [guestSessionMode, setGuestSessionMode] = useState(false);
   const [darkMode, setDarkMode] = useState(false);
   const [fontScale, setFontScale] = useState(1);
   const [portalLanguage, setPortalLanguage] = useState("en");
   const [showSettings, setShowSettings] = useState(false);
-  const [searchQuery, setSearchQuery] = useState("");
+  const [expiredToken, setExpiredToken] = useState(null);
 
-  const [scrolled, setScrolled] = useState(false);
 
   const [transcriptHistory, setTranscriptHistory] = useState([]);
   const [liveTranscript, setLiveTranscript] = useState("");
@@ -57,47 +68,23 @@ function App() {
 
   const [translations, setTranslations] = useState({});
 
-  const [riskAnalysis, setRiskAnalysis] = useState({
-    risk_level: "low",
-    risk_score: 0,
-    risk_terms: [],
-    risk_categories: [],
-    ambiguity: false,
-    ambiguity_score: 0,
-    ambiguous_terms: [],
-    ambiguity_categories: [],
-    uncertainty: false,
-    uncertainty_terms: [],
-    attribution_risk: false,
-    attribution_terms: [],
-    escalatory_language: false,
-    escalatory_terms: [],
-  });
+  const [riskAnalysis, setRiskAnalysis] = useState(null);
 
-  const [selectedLanguages, setSelectedLanguages] = useState([
-    "English",
-    "Hindi",
-    "French",
-    "Arabic",
-    "Spanish",
-    "Russian",
-    "Italian",
-    "Japanese",
-    "German",
-    "Hebrew",
-  ]);
+  const [selectedLanguages, setSelectedLanguages] = useState(languages);
 
   const socketRef = useRef(null);
   const streamRef = useRef(null);
   const audioContextRef = useRef(null);
+  const micRequestRef = useRef(null);
   const sourceRef = useRef(null);
   const workletRef = useRef(null);
+  const historyRefreshRef = useRef(null);
   const speechActiveRef = useRef(false);
   const silenceTimerRef = useRef(null);
   const pausedRef = useRef(false);
   const recordingControlRef = useRef(null);
   const listeningLanguageRef = useRef("en");
-  const { speaking, speakTranslation, stopSpeaking } = useSpeechSynthesis();
+  const { speaking, speechError, speakTranslation, stopSpeaking } = useSpeechSynthesis();
   const SPEECH_THRESHOLD = 0.008;
   const SILENCE_TIMEOUT = 900;
 
@@ -121,19 +108,54 @@ function App() {
   }, [listeningLanguage]);
 
   useEffect(() => {
-    const handleScroll = () => {
-      setScrolled(window.scrollY > 180);
+    const navigate = () => {
+      setRoute(readPortalRoute());
+      window.scrollTo(0, 0);
     };
-
-    window.addEventListener("scroll", handleScroll);
-
-    return () => {
-      window.removeEventListener("scroll", handleScroll);
-    };
+    window.addEventListener("hashchange", navigate);
+    return () => window.removeEventListener("hashchange", navigate);
   }, []);
 
+  const interpretationVisible = route.section === "live";
+  const needsWorkspace = interpretationVisible || route.section === "analysis" || route.section === "sessions";
+  const guest = useGuestWorkspace(needsWorkspace && !loggedUser);
+  const workspace = loggedUser || guest.workspace;
+  const accessToken = workspace?.accessToken;
+  const workspaceExpired = Boolean(accessToken && expiredToken === accessToken);
+  const workspaceReady = Boolean(accessToken && !workspaceExpired);
+  const shouldConnect = workspaceReady && (interpretationVisible || listening || pausePending);
+
+  const releaseAudio = async () => {
+    micRequestRef.current = null;
+    window.clearTimeout(silenceTimerRef.current);
+    silenceTimerRef.current = null;
+    speechActiveRef.current = false;
+
+    const worklet = workletRef.current;
+    const source = sourceRef.current;
+    const context = audioContextRef.current;
+    const stream = streamRef.current;
+    workletRef.current = null;
+    sourceRef.current = null;
+    audioContextRef.current = null;
+    streamRef.current = null;
+    if (worklet) worklet.port.onmessage = null;
+    stream?.getTracks().forEach(track => track.stop());
+    try {
+      worklet?.disconnect();
+      source?.disconnect();
+    } catch {
+      // Closing the context also releases its disconnected nodes.
+    }
+    if (context && context.state !== "closed") await context.close().catch(() => {});
+    setListening(false);
+    setPaused(false);
+    setPausePending(false);
+    pausedRef.current = false;
+  };
 
   useEffect(() => {
+    if (!shouldConnect) return;
     let isMounted = true;
     let reconnectTimer = null;
     let socket = null;
@@ -144,28 +166,22 @@ function App() {
       }
 
       setConnected(false);
-      setBackendStatus("connecting");
 
       socket = createWebSocket({
+        credential: accessToken,
         onOpen: () => {
           if (!isMounted) {
             return;
           }
 
-          console.log("✅ Connected to backend");
           setConnected(true);
-          setBackendStatus("connected");
+          setLiveNotice("");
         },
 
         onMessage: event => {
+          if (!isMounted) return;
           try {
             const data = JSON.parse(event.data);
-
-            console.log("📩 Backend:", data);
-
-            if (data.type === "connection") {
-              console.log(data.message);
-            }
 
             if (data.type === "recording_paused") {
               setPaused(true);
@@ -190,6 +206,13 @@ function App() {
 
             if (data.type === "partial_transcript") {
               setLiveTranscript(data.text || "");
+            }
+
+            if (data.type === "language_detected") {
+              setSourceLanguage({
+                code: data.code,
+                name: data.language,
+              });
             }
 
             if (
@@ -223,42 +246,23 @@ function App() {
               }));
 
               if (data.type === "translations") {
-                const languageMap = {
-                  en: "English",
-                  hi: "Hindi",
-                  fr: "French",
-                  ar: "Arabic",
-                  es: "Spanish",
-                };
-
-                const targetLanguage =
-                  languageMap[
-                    listeningLanguageRef.current
-                  ];
-
-                const spokenText =
-                  data.translations?.[targetLanguage];
+                setAnalysisRevision(previous => previous + 1);
+                const code = listeningLanguageRef.current;
+                const spokenText = data.translations?.[inputLanguageNames[code]];
 
                 if (spokenText) {
-                  speakTranslation(
-                    spokenText,
-                    listeningLanguageRef.current
-                  );
+                  speakTranslation(spokenText, code);
                 }
               }
             }
 
             if (data.type === "risk_analysis") {
-              setRiskAnalysis(
-                data.data || {}
-              );
+              setRiskAnalysis(data.data || null);
+              setAnalysisRevision(previous => previous + 1);
             }
 
             if (data.type === "error") {
-              console.error(
-                "❌ Backend:",
-                data.message
-              );
+              setLiveNotice("Interpretation is temporarily unavailable. Try again shortly.");
             }
 
           } catch (error) {
@@ -269,29 +273,18 @@ function App() {
           }
         },
 
-        onError: error => {
-          console.error(
-            "❌ WebSocket error:",
-            error
-          );
-
+        onError: () => {
           if (isMounted) {
             setConnected(false);
-            setBackendStatus("connecting");
           }
         },
 
-        onClose: () => {
+        onClose: event => {
           if (!isMounted) {
             return;
           }
 
-          console.log(
-            "🔴 WebSocket closed"
-          );
-
           setConnected(false);
-          setBackendStatus("connecting");
 
           const pendingControl = recordingControlRef.current;
           if (pendingControl) {
@@ -300,16 +293,20 @@ function App() {
             pendingControl.resolve(false);
           }
 
-          reconnectTimer = window.setTimeout(() => {
-            connectSocket();
-          }, 2000);
+          if (event.code === 1008) {
+            setExpiredToken(accessToken);
+            stopSpeaking();
+            void releaseAudio();
+            return;
+          }
+          reconnectTimer = window.setTimeout(connectSocket, 2000);
         },
       });
 
       socketRef.current = socket;
     };
 
-    connectSocket();
+    reconnectTimer = window.setTimeout(connectSocket, 0);
 
     return () => {
       isMounted = false;
@@ -318,17 +315,13 @@ function App() {
         window.clearTimeout(reconnectTimer);
       }
 
-      if (socketRef.current) {
-        try {
-          socketRef.current.close();
-        } catch (error) {
-          void error;
-        }
-      }
+      if (socketRef.current === socket) socketRef.current = null;
+      if (socket?.readyState === WebSocket.OPEN) socket.close();
+      if (socket?.readyState === WebSocket.CONNECTING) socket.onopen = () => socket.close();
     };
-  // The socket is intentionally created once; mutable refs provide current runtime state.
+  // Mutable refs provide runtime state while the signed-in user stays the same.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [shouldConnect, accessToken]);
 
 
   const sendJSON = data => {
@@ -435,6 +428,9 @@ function App() {
 
 
   const startListening = async () => {
+    if (!connected || listening || micRequestRef.current) return;
+    const micRequest = {};
+    micRequestRef.current = micRequest;
     try {
       stopSpeaking();
 
@@ -452,7 +448,6 @@ function App() {
 
       sendJSON({
         type: "SESSION_START",
-        user_id: loggedUser?.id,
         source_language: selectedInputLanguage,
         target_languages: selectedLanguages,
       });
@@ -461,22 +456,7 @@ function App() {
       setLiveTranscript("");
       setTranslations({});
 
-      setRiskAnalysis({
-        risk_level: "low",
-        risk_score: 0,
-        risk_terms: [],
-        risk_categories: [],
-        ambiguity: false,
-        ambiguity_score: 0,
-        ambiguous_terms: [],
-        ambiguity_categories: [],
-        uncertainty: false,
-        uncertainty_terms: [],
-        attribution_risk: false,
-        attribution_terms: [],
-        escalatory_language: false,
-        escalatory_terms: [],
-      });
+      setRiskAnalysis(null);
 
       setSourceLanguage({
         code: selectedInputLanguage,
@@ -496,6 +476,10 @@ function App() {
           },
         });
 
+      if (micRequestRef.current !== micRequest) {
+        stream.getTracks().forEach(track => track.stop());
+        return;
+      }
       streamRef.current = stream;
 
       const AudioContext =
@@ -516,6 +500,7 @@ function App() {
       ) {
         await audioContext.resume();
       }
+      if (micRequestRef.current !== micRequest) return;
 
       console.log(
         "🔊 Sample rate:",
@@ -537,6 +522,7 @@ function App() {
       await audioContext.audioWorklet.addModule(
         "/pcm-processor.js"
       );
+      if (micRequestRef.current !== micRequest) return;
 
       const source =
         audioContext.createMediaStreamSource(
@@ -577,17 +563,13 @@ function App() {
         "🟢 MICROPHONE LISTENING"
       );
 
-    } catch (error) {
-      console.error(
-        "❌ Microphone error:",
-        error
-      );
-
-      alert(
-        "Could not access microphone. Please allow microphone permission."
-      );
-
-      stopListening();
+    } catch {
+      if (micRequestRef.current === micRequest) {
+        setLiveNotice("The microphone could not start. Check your browser permission and microphone.");
+        void stopListening();
+      }
+    } finally {
+      if (micRequestRef.current === micRequest) micRequestRef.current = null;
     }
   };
 
@@ -660,85 +642,27 @@ function App() {
       await requestRecordingControl("STOP_RECORDING", "recording_stopped");
     }
 
-    if (
-      silenceTimerRef.current
-    ) {
-      clearTimeout(
-        silenceTimerRef.current
-      );
-
-      silenceTimerRef.current = null;
-    }
-
-    speechActiveRef.current =
-      false;
-
-    if (workletRef.current) {
-      try {
-        workletRef.current.port.onmessage =
-          null;
-
-        workletRef.current.disconnect();
-      } catch (error) {
-        void error;
-      }
-
-      workletRef.current = null;
-    }
-
-    if (sourceRef.current) {
-      try {
-        sourceRef.current.disconnect();
-      } catch (error) {
-        void error;
-      }
-
-      sourceRef.current = null;
-    }
-
-    if (audioContextRef.current) {
-      try {
-        await audioContextRef.current.close();
-      } catch (error) {
-        void error;
-      }
-
-      audioContextRef.current = null;
-    }
-
-    if (streamRef.current) {
-      streamRef.current
-        .getTracks()
-        .forEach(track =>
-          track.stop()
-        );
-
-      streamRef.current = null;
-    }
-
-    setListening(false);
-    setPaused(false);
-    setPausePending(false);
-    pausedRef.current = false;
+    await releaseAudio();
     void refreshSessionHistory();
   };
 
   const refreshSessionHistory = async () => {
-    if (!loggedUser?.id) {
-      return;
-    }
-
+    if (!accessToken) return;
+    historyRefreshRef.current?.abort();
+    const controller = new AbortController();
+    historyRefreshRef.current = controller;
     try {
-      const response = await fetch(`${API_BASE}/api/sessions?user_id=${loggedUser.id}`);
-      if (response.ok) {
-        const data = await response.json();
-        setSessionHistory(data.sessions || []);
-      }
+      const data = await portalRequest("/api/sessions", { token: accessToken, signal: controller.signal });
+      if (controller.signal.aborted) return;
+      setSessionHistory(data.sessions || []);
+      setHistoryNotice("");
     } catch (error) {
-      console.error("Session history refresh failed", error);
+      if (!controller.signal.aborted) {
+        if (error.status === 401) setExpiredToken(accessToken);
+        else setHistoryNotice("Saved sessions are temporarily unavailable.");
+      }
     }
   };
-
 
   const changeInputLanguage =
     languageCode => {
@@ -783,34 +707,6 @@ function App() {
     };
 
 
-  const goToSection = section => {
-    setActiveSection(section);
-
-    if (section === "multi-device") {
-      window.scrollTo({ top: 0, behavior: "smooth" });
-      return;
-    }
-
-    if (section === "settings") {
-      setShowSettings(true);
-      return;
-    }
-
-    if (section === "home") {
-      window.scrollTo({ top: 0, behavior: "smooth" });
-      return;
-    }
-
-    const element = document.getElementById(`section-${section}`);
-
-    if (element) {
-      element.scrollIntoView({
-        behavior: "smooth",
-        block: "start",
-      });
-    }
-  };
-
   const increaseFont = () => {
     setFontScale(current => Math.min(current + 0.1, 1.5));
   };
@@ -823,61 +719,11 @@ function App() {
     setFontScale(1);
   };
 
-  const toggleTheme = () => {
-    setDarkMode(current => !current);
-  };
-
   const handlePortalLanguage = language => {
     setPortalLanguage(language);
     document.documentElement.lang = language;
     document.documentElement.dir = language === "ar" ? "rtl" : "ltr";
   };
-
-  const handlePortalSearch = event => {
-    event.preventDefault();
-
-    const query = searchQuery.trim().toLowerCase();
-
-    if (!query) {
-      return;
-    }
-
-    const sectionMap = [
-      ["risk", ["risk", "analysis", "जोखिम", "مخاطر"]],
-      ["diplomatic", ["diplomatic", "assistance", "राजनयिक", "دبلوماسية"]],
-      ["realtime", ["real-time", "interpretation", "translation", "व्याख्या", "الترجمة"]],
-      ["settings", ["setting", "configuration", "सेटिंग", "إعدادات"]],
-      ["home", ["home", "होम", "الرئيسية"]],
-    ];
-
-    const match = sectionMap.find(([, words]) =>
-      words.some(word => query.includes(word))
-    );
-
-    if (match) {
-      goToSection(match[0]);
-    } else {
-      const content = document.querySelector(".portal-main");
-      const textContent = content?.innerText.toLowerCase() || "";
-
-      if (textContent.includes(query)) {
-        const firstMatch = Array.from(
-          content.querySelectorAll("section, article, h1, h2, h3, p")
-        ).find(node =>
-          node.textContent.toLowerCase().includes(query)
-        );
-
-        firstMatch?.scrollIntoView({
-          behavior: "smooth",
-          block: "center",
-        });
-      } else {
-        alert(`No portal section found for "${searchQuery}".`);
-      }
-    }
-  };
-
-  const showBackendLoader = backendStatus !== "connected";
 
   useEffect(() => {
     if (loggedUser) {
@@ -888,175 +734,185 @@ function App() {
   }, [loggedUser]);
 
   useEffect(() => {
-    const loadSessionHistory = async () => {
-      if (!loggedUser?.id) {
-        setSessionHistory([]);
-        return;
+    if (!accessToken) return;
+    const controller = new AbortController();
+    portalRequest("/api/sessions", { token: accessToken, signal: controller.signal }).then(data => {
+      setSessionHistory(data.sessions || []);
+      setHistoryNotice("");
+    }).catch(error => {
+      if (!controller.signal.aborted) {
+        if (error.status === 401) setExpiredToken(accessToken);
+        else setHistoryNotice("Saved sessions are temporarily unavailable.");
       }
+    });
+    return () => controller.abort();
+  }, [accessToken]);
 
-      try {
-        const response = await fetch(`${API_BASE}/api/sessions?user_id=${loggedUser.id}`);
+  const clearWorkspace = async () => {
+    if (listening) await stopListening();
+    else await releaseAudio();
+    stopSpeaking();
+    historyRefreshRef.current?.abort();
+    historyRefreshRef.current = null;
+    setConnected(false);
+    setLiveTranscript("");
+    setTranscriptHistory([]);
+    setTranslations({});
+    setRiskAnalysis(null);
+    setSessionHistory([]);
+    setHistoryNotice("");
+    setLiveNotice("");
+    setActiveSession(null);
+    setExpiredToken(null);
+  };
 
-        if (!response.ok) {
-          throw new Error("Failed to load session history");
-        }
-
-        const data = await response.json();
-        setSessionHistory(data.sessions || []);
-      } catch (error) {
-        console.error("Session history load failed", error);
-      }
-    };
-
-    loadSessionHistory();
-  }, [loggedUser?.id]);
-
-  if (guestSessionMode) {
-    if (activeSession) {
-      return (
-        <MultiDeviceRoom
-          session={activeSession.session}
-          participant={activeSession.participant}
-          onLeave={() => {
-            setActiveSession(null);
-            setGuestSessionMode(false);
-          }}
-        />
-      );
+  const signOut = async () => {
+    await clearWorkspace();
+    if (loggedUser?.accessToken) {
+      void portalRequest("/api/auth/session", { method: "DELETE", token: loggedUser.accessToken }).catch(() => {});
     }
-    return (
-      <SessionHome
-        onSessionStarted={(data) => setActiveSession(data)}
-        loggedUser={null}
-        onBack={() => setGuestSessionMode(false)}
-      />
-    );
-  }
+    setLoggedUser(null);
+    window.location.hash = portalLink("home");
+  };
 
-  if (!loggedUser) {
-    return (
-      <LoginPage
-        onLoginSuccess={setLoggedUser}
-        onJoinSessionGuest={() => setGuestSessionMode(true)}
-      />
-    );
-  }
+  const restartWorkspace = async () => {
+    await clearWorkspace();
+    setLoggedUser(null);
+    if (!loggedUser) guest.restart();
+  };
 
-  if (activeSession) {
-    return (
-      <div className={`sugam-shell ${darkMode ? "theme-dark" : "theme-light"}`} style={{ fontSize: `${fontScale}em` }}>
-        <div className="logged-user-bar">
-          <div className="logged-user-meta">
-            <span className="logged-user-label">Signed in as</span>
-            <strong>{loggedUser?.name || loggedUser?.email}</strong>
-          </div>
-          <button
-            type="button"
-            className="logged-user-signout"
-            onClick={() => setActiveSession(null)}
-          >
-            ← Exit Session to Dashboard
-          </button>
+  const visibleTranslations = languages
+    .filter(language => selectedLanguages.includes(language))
+    .map(language => ({ language, text: translations[language] || "" }));
+  const riskLevel = riskAnalysis?.risk_level || "low";
+
+  const workspaceStatus = <WorkspaceStatus failed={guest.failed} expired={workspaceExpired} retry={restartWorkspace} />;
+  const interpretationTitle = portalLanguage === "en" ? "Live Interpretation" : t.realtime;
+  const interpretation = interpretationVisible && (
+    <section className="dip-live-workspace" aria-labelledby="live-interpretation-heading">
+      <PageHero title={interpretationTitle} headingId="live-interpretation-heading">
+        <p>Transcribe speech in real time and listen to translations in your chosen languages.</p>
+      </PageHero>
+      <div className="dip-wrap dip-live-head">
+        <div className="dip-live-preflight">
+          <p className="dip-feed-date">Audio goes to the interpretation server. Translation may use online providers. {loggedUser ? "Finalized transcripts are saved to your account." : "Guest work is available in this tab for up to 24 hours."}</p>
+          {!listening && <DeviceCheck key={listeningLanguage} languageCode={listeningLanguage} />}
         </div>
+        {!workspaceReady && workspaceStatus}
+        {liveNotice && <p className="dip-status" role="status">{liveNotice}</p>}
+        {workspaceReady && !connected && !liveNotice && <p className="dip-status" role="status">Connecting to the interpretation service…</p>}
+      </div>
+      {workspaceReady && (
+        <WorkspaceDashboard
+          t={t}
+          listening={listening}
+          paused={paused}
+          pausePending={pausePending}
+          selectedInputLanguage={selectedInputLanguage}
+          changeInputLanguage={changeInputLanguage}
+          inputLanguageNames={inputLanguageNames}
+          startListening={startListening}
+          pauseListening={pauseListening}
+          resumeListening={resumeListening}
+          stopListening={stopListening}
+          languages={languages}
+          selectedLanguages={selectedLanguages}
+          toggleLanguage={toggleLanguage}
+          listeningLanguage={listeningLanguage}
+          setListeningLanguage={setListeningLanguage}
+          languageCodes={languageCodes}
+          speaking={speaking}
+          speechError={speechError}
+          stopSpeaking={stopSpeaking}
+          liveTranscript={liveTranscript}
+          transcriptHistory={transcriptHistory}
+          sourceLanguage={sourceLanguage}
+          connected={connected}
+          visibleTranslations={visibleTranslations}
+          languageFlags={languageFlags}
+          languageCodesMap={languageCodes}
+          speakTranslation={speakTranslation}
+          riskAnalysis={riskAnalysis}
+          riskClass={"risk-" + riskLevel}
+          riskLabel={riskLevel.replace("-", " ")}
+          sessionHistory={sessionHistory}
+          accessToken={accessToken}
+          historyNotice={historyNotice}
+          guestMode={!loggedUser}
+        />
+      )}
+    </section>
+  );
+
+  let page;
+  switch (route.section) {
+    case "updates":
+      page = <DiplomaticUpdates params={route.params} />;
+      break;
+    case "announcement":
+      page = <AnnouncementDetails id={route.id} />;
+      break;
+    case "about":
+      page = <AboutPortal />;
+      break;
+    case "analysis":
+      page = <AmbiguityDashboard token={workspaceReady ? accessToken : undefined} revision={analysisRevision} workspaceStatus={workspaceStatus} restartWorkspace={restartWorkspace} />;
+      break;
+    case "signin": {
+      const requested = route.params.get("next");
+      const next = ["home", "analysis", "sessions", "updates", "about"].includes(requested) ? requested : "live";
+      page = <LoginPage next={next} onLoginSuccess={async user => {
+        await clearWorkspace();
+        setLoggedUser(user);
+        window.location.hash = portalLink(next);
+      }} />;
+      break;
+    }
+    case "sessions":
+      page = activeSession ? (
         <MultiDeviceRoom
           session={activeSession.session}
           participant={activeSession.participant}
+          participantToken={activeSession.participantToken}
+          account={workspaceReady ? workspace : null}
           onLeave={() => setActiveSession(null)}
         />
-      </div>
-    );
+      ) : (
+        <SessionHome onSessionStarted={setActiveSession} workspace={workspaceReady ? workspace : null} workspaceStatus={workspaceStatus} />
+      );
+      break;
+    case "live":
+      page = interpretation;
+      break;
+    default:
+      page = <DiplomaticHome />;
   }
-
-  if (showBackendLoader) {
-    return <ConnectionLoader backendStatus={backendStatus} />;
-  }
-
-  const visibleTranslations =
-    languages
-      .filter(language =>
-        selectedLanguages.includes(
-          language
-        )
-      )
-      .map(language => ({
-        language,
-        text:
-          translations[language] ||
-          "",
-        risk:
-          language === "Arabic"
-            ? "MEDIUM"
-            : "LOW",
-      }));
-
-  const riskClass =
-    riskAnalysis.risk_level === "high"
-      ? "risk-high"
-      : riskAnalysis.risk_level === "medium-high"
-        ? "risk-medium-high"
-        : riskAnalysis.risk_level === "medium"
-          ? "risk-medium"
-          : "risk-low";
-
-  const riskLabel =
-    (riskAnalysis.risk_level || "low")
-      .replace("-", " ")
-      .toUpperCase();
 
   return (
     <PortalWorkspace
+      route={route.section}
+      updateQuery={route.section === "updates" ? route.params.get("query") || "" : ""}
       loggedUser={loggedUser}
-      setLoggedUser={setLoggedUser}
+      listening={listening && !paused}
+      signOut={signOut}
       darkMode={darkMode}
+      setDarkMode={setDarkMode}
       fontScale={fontScale}
-      scrolled={scrolled}
-      searchQuery={searchQuery}
-      setSearchQuery={setSearchQuery}
-      t={t}
-      goToSection={goToSection}
       decreaseFont={decreaseFont}
+      resetFont={resetFont}
       increaseFont={increaseFont}
-      toggleTheme={toggleTheme}
+      t={t}
       showSettings={showSettings}
       setShowSettings={setShowSettings}
+      portalLanguage={portalLanguage}
       handlePortalLanguage={handlePortalLanguage}
-      resetFont={resetFont}
-      handlePortalSearch={handlePortalSearch}
-      activeSection={activeSection}
-      setActiveSection={setActiveSection}
-      setActiveSession={setActiveSession}
-      listening={listening}
-      paused={paused}
-      pausePending={pausePending}
-      selectedInputLanguage={selectedInputLanguage}
-      changeInputLanguage={changeInputLanguage}
-      inputLanguageNames={inputLanguageNames}
-      startListening={startListening}
-      pauseListening={pauseListening}
-      resumeListening={resumeListening}
-      stopListening={stopListening}
       languages={languages}
       selectedLanguages={selectedLanguages}
       toggleLanguage={toggleLanguage}
-      listeningLanguage={listeningLanguage}
-      setListeningLanguage={setListeningLanguage}
-      languageCodes={languageCodes}
-      speaking={speaking}
-      stopSpeaking={stopSpeaking}
-      liveTranscript={liveTranscript}
-      transcriptHistory={transcriptHistory}
-      sourceLanguage={sourceLanguage}
-      connected={connected}
-      visibleTranslations={visibleTranslations}
-      languageFlags={languageFlags}
-      speakTranslation={speakTranslation}
-      riskAnalysis={riskAnalysis}
-      riskClass={riskClass}
-      riskLabel={riskLabel}
-      sessionHistory={sessionHistory}
-      setDarkMode={setDarkMode}
-      portalLanguage={portalLanguage}
-    />
+    >
+      {page}
+    </PortalWorkspace>
   );
 }
+
 export default App;

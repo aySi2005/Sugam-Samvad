@@ -1,8 +1,6 @@
 import asyncio
 import json
 import logging
-import os
-import secrets
 import time
 from datetime import datetime, timezone
 
@@ -17,6 +15,7 @@ except ImportError:  # pragma: no cover - used on lightweight hosted deployments
 from app.services import storage
 from app.services.audio_pipeline import SAMPLE_RATE, transcribe_pcm, translate_languages
 from app.services.context_manager import ContextManager
+from app.services.languages import LANGUAGE_NAMES
 from app.services.risk_detector import detect_risk
 from app.services.transcript_pdf import create_transcript_pdf
 
@@ -45,33 +44,7 @@ MIN_WORDS_FOR_TRANSLATION = 2
 MAX_AUDIO_MESSAGE_BYTES = 64 * 1024
 MAX_MESSAGES_PER_SECOND = 120
 
-ALLOWED_SOURCE_LANGUAGES = {
-    "auto",
-    "en",
-    "hi",
-    "fr",
-    "ar",
-    "es",
-    "ru",
-    "it",
-    "ja",
-    "de",
-    "he",
-}
-
-LANGUAGE_NAMES = {
-    "en": "English",
-    "hi": "Hindi",
-    "fr": "French",
-    "ar": "Arabic",
-    "es": "Spanish",
-    "ru": "Russian",
-    "it": "Italian",
-    "ja": "Japanese",
-    "de": "German",
-    "he": "Hebrew",
-    "auto": "Auto Detect",
-}
+ALLOWED_SOURCE_LANGUAGES = {*LANGUAGE_NAMES, "auto"}
 
 
 class EnergyVADIterator:
@@ -105,24 +78,9 @@ class EnergyVADIterator:
 
 
 def build_websocket_endpoint(vad_model):
-    async def websocket_endpoint(websocket: WebSocket):
-        # Authentication disabled for testing - TODO: fix this
-        # expected_token = os.getenv("DIPLOMAI_SESSION_TOKEN")
-        # provided_token = websocket.query_params.get("token")
-        #
-        # if expected_token and provided_token:
-        #     if not secrets.compare_digest(
-        #         provided_token,
-        #         expected_token,
-        #     ):
-        #         await websocket.accept()
-        #         await websocket.close(code=1008, reason="Authentication failed")
-        #         security_logger.warning("WebSocket authentication failed")
-        #         return
-
-        await websocket.accept()
-
-        security_logger.info("WebSocket authentication successful")
+    async def websocket_endpoint(websocket: WebSocket, user_id: int, *, accepted: bool = False):
+        if not accepted:
+            await websocket.accept()
 
         context_manager = ContextManager(max_sentences=10)
 
@@ -169,7 +127,7 @@ def build_websocket_endpoint(vad_model):
         closed = False
         recording_paused = False
         current_session_id = None
-        current_user_id = None
+        current_user_id = user_id
         current_session_started_at = None
         current_target_languages = []
 
@@ -241,11 +199,6 @@ def build_websocket_endpoint(vad_model):
 
                 if text != last_partial_text:
                     last_partial_text = text
-
-                    print(
-                        "📝 LIVE TRANSCRIPT:",
-                        text,
-                    )
 
                     await safe_send({
                         "type": "partial_transcript",
@@ -379,16 +332,16 @@ def build_websocket_endpoint(vad_model):
             if not translations:
                 return
 
-            await safe_send({
-                "type": "translations",
-                "translations": translations,
-            })
-
             if saved_segment_id is not None:
                 storage.update_segment_translations(
                     saved_segment_id,
                     translations,
                 )
+
+            await safe_send({
+                "type": "translations",
+                "translations": translations,
+            })
 
             print("🌍 FINAL TRANSLATIONS SENT")
 
@@ -421,10 +374,9 @@ def build_websocket_endpoint(vad_model):
             language_confidence = result.get("language_probability", 0.0)
             source_language_name = LANGUAGE_NAMES.get(
                 source_language_code,
-                source_language_code.upper(),
+                "Auto Detect" if source_language_code == "auto" else source_language_code.upper(),
             )
 
-            print("📝 FINAL TRANSCRIPT:", text)
             print(
                 "🌐 FINAL LANGUAGE:",
                 source_language_name,
@@ -455,15 +407,9 @@ def build_websocket_endpoint(vad_model):
             print(f"   Risk Score: {risk_analysis['risk_score']}")
             print(f"   Risk Categories: {risk_analysis['risk_categories']}")
             print(f"   Ambiguity: {risk_analysis['ambiguity']}")
-            print(f"   Ambiguous Terms: {risk_analysis['ambiguous_terms']}")
             print(f"   Uncertainty: {risk_analysis['uncertainty']}")
             print(f"   Attribution Risk: {risk_analysis['attribution_risk']}")
             print(f"   Escalatory Language: {risk_analysis['escalatory_language']}")
-
-            await safe_send({
-                "type": "risk_analysis",
-                "data": risk_analysis,
-            })
 
             saved_segment_id = None
             if current_session_id is not None:
@@ -471,7 +417,14 @@ def build_websocket_endpoint(vad_model):
                     current_session_id,
                     text,
                     {},
+                    risk_analysis,
+                    source_language_code,
                 )
+
+            await safe_send({
+                "type": "risk_analysis",
+                "data": risk_analysis,
+            })
 
             context_manager.add_sentence(
                 text,
@@ -720,32 +673,24 @@ def build_websocket_endpoint(vad_model):
                     except json.JSONDecodeError:
                         continue
 
+                    if not isinstance(data, dict):
+                        continue
+
                     if data.get("type") == "SESSION_START":
                         recording_paused = False
                         current_session_started_at = time.monotonic()
-                        try:
-                            current_user_id = int(data.get("user_id", current_user_id or 0) or 0)
-                        except (TypeError, ValueError):
-                            current_user_id = None
-
-                        current_target_languages = data.get("target_languages") or []
-
-                        if current_user_id:
-                            current_session_id = storage.create_session(
-                                data.get("source_language") or selected_source_language,
-                                current_target_languages,
-                                current_user_id,
-                            )
-                            print(
-                                "📜 SESSION STARTED FOR USER",
-                                current_user_id,
-                                "SESSION ID",
-                                current_session_id,
-                            )
-                        else:
-                            current_session_id = None
-                            print("📜 SESSION STARTED WITHOUT USER ID")
-
+                        requested = data.get("source_language")
+                        if isinstance(requested, str) and requested in ALLOWED_SOURCE_LANGUAGES:
+                            selected_source_language = requested
+                        targets = data.get("target_languages")
+                        valid_names = set(LANGUAGE_NAMES.values())
+                        current_target_languages = (
+                            [name for name in targets if isinstance(name, str) and name in valid_names][:10]
+                            if isinstance(targets, list) else []
+                        )
+                        current_session_id = storage.create_session(
+                            selected_source_language, current_target_languages, current_user_id,
+                        )
                         continue
 
                     if data.get("type") == "PAUSE_RECORDING":
@@ -862,6 +807,9 @@ def build_websocket_endpoint(vad_model):
 
         except WebSocketDisconnect:
             pass
+        except Exception:
+            security_logger.exception("Live interpretation connection failed")
+            await safe_send({"type": "error", "message": "Interpretation is temporarily unavailable."})
 
         finally:
             closed = True

@@ -1,3 +1,6 @@
+import { useEffect, useRef } from "react";
+import { PORTAL_LANGUAGE_OPTIONS } from "../data/portalData";
+
 function SettingsModal({
   showSettings,
   setShowSettings,
@@ -13,19 +16,26 @@ function SettingsModal({
   resetFont,
   increaseFont,
 }) {
+  const dialogRef = useRef(null);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (showSettings && dialog && !dialog.open) dialog.showModal();
+  }, [showSettings]);
+
   if (!showSettings) {
     return null;
   }
 
   return (
-    <div
+    <dialog
+      ref={dialogRef}
       className="settings-overlay"
-      role="dialog"
-      aria-modal="true"
       aria-label={t.settings}
+      onClose={() => setShowSettings(false)}
       onMouseDown={event => {
         if (event.target === event.currentTarget) {
-          setShowSettings(false);
+          event.currentTarget.close();
         }
       }}
     >
@@ -35,7 +45,7 @@ function SettingsModal({
           <button
             type="button"
             className="settings-close"
-            onClick={() => setShowSettings(false)}
+            onClick={() => dialogRef.current?.close()}
             aria-label={t.close}
           >
             ×
@@ -46,9 +56,9 @@ function SettingsModal({
           <h3>{t.accessibility}</h3>
 
           <div className="settings-row">
-            <button type="button" onClick={decreaseFont}>A-</button>
-            <button type="button" onClick={resetFont}>A</button>
-            <button type="button" onClick={increaseFont}>A+</button>
+            <button type="button" onClick={decreaseFont} aria-label="Decrease text size">A−</button>
+            <button type="button" onClick={resetFont} aria-label="Reset text size">A</button>
+            <button type="button" onClick={increaseFont} aria-label="Increase text size">A+</button>
           </div>
         </div>
 
@@ -57,14 +67,13 @@ function SettingsModal({
 
           <select
             className="settings-select"
+            aria-label={t.language}
             value={portalLanguage}
             onChange={event => handlePortalLanguage(event.target.value)}
           >
-            <option value="en">English</option>
-            <option value="hi">हिन्दी</option>
-            <option value="fr">Français</option>
-            <option value="es">Español</option>
-            <option value="ar">العربية</option>
+            {Object.entries(PORTAL_LANGUAGE_OPTIONS).map(([code, label]) => (
+              <option key={code} value={code} lang={code}>{label}</option>
+            ))}
           </select>
         </div>
 
@@ -107,7 +116,7 @@ function SettingsModal({
           </div>
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }
 

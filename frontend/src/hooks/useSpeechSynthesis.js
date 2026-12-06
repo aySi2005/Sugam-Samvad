@@ -1,20 +1,10 @@
 import { useRef, useState } from "react";
-
-const SPEECH_LANGUAGE_CODES = {
-  en: "en-US",
-  hi: "hi-IN",
-  fr: "fr-FR",
-  ar: "ar-SA",
-  es: "es-ES",
-  ru: "ru-RU",
-  it: "it-IT",
-  ja: "ja-JP",
-  de: "de-DE",
-  he: "he-IL",
-};
+import { INPUT_LANGUAGE_NAMES } from "../data/portalData";
+import { findSpeechVoice } from "../services/tts";
 
 export function useSpeechSynthesis() {
   const [speaking, setSpeaking] = useState(false);
+  const [speechError, setSpeechError] = useState("");
   const speechQueueRef = useRef([]);
   const speechPlayingRef = useRef(false);
 
@@ -31,13 +21,11 @@ export function useSpeechSynthesis() {
 
     const nextSpeech = speechQueueRef.current.shift();
     const { text, languageCode } = nextSpeech;
-    const targetLanguage = SPEECH_LANGUAGE_CODES[languageCode];
     const voices = window.speechSynthesis.getVoices();
-    const voice = voices.find(candidate => candidate.lang === targetLanguage) ||
-      voices.find(candidate => candidate.lang && candidate.lang.startsWith(languageCode));
+    const voice = findSpeechVoice(voices, languageCode);
 
     if (!voice) {
-      console.warn(`⚠️ No TTS voice available for ${languageCode}`);
+      setSpeechError(`This device has no voice for ${INPUT_LANGUAGE_NAMES[languageCode] || languageCode}.`);
       playNextSpeech();
       return;
     }
@@ -52,21 +40,20 @@ export function useSpeechSynthesis() {
     speechPlayingRef.current = true;
     setSpeaking(true);
 
-    console.log("🔊 Speaking:", languageCode, voice.name, text);
-
     utterance.onstart = () => {
       setSpeaking(true);
     };
 
     utterance.onend = () => {
-      console.log("✅ Speech finished");
       setTimeout(() => {
         playNextSpeech();
       }, 150);
     };
 
-    utterance.onerror = () => {
-      console.warn("⚠️ Speech error");
+    utterance.onerror = event => {
+      if (event.error !== "canceled" && event.error !== "interrupted") {
+        setSpeechError("The browser could not play the selected voice.");
+      }
       setTimeout(() => {
         playNextSpeech();
       }, 150);
@@ -76,10 +63,13 @@ export function useSpeechSynthesis() {
   };
 
   const speakTranslation = (text, languageCode) => {
-    if (!text || !window.speechSynthesis) {
+    if (!text) return;
+    if (!window.speechSynthesis) {
+      setSpeechError("Speech playback is unavailable in this browser.");
       return;
     }
 
+    setSpeechError("");
     speechQueueRef.current.push({ text, languageCode });
     if (speechPlayingRef.current) {
       return;
@@ -97,7 +87,8 @@ export function useSpeechSynthesis() {
     }
 
     setSpeaking(false);
+    setSpeechError("");
   };
 
-  return { speaking, speakTranslation, stopSpeaking };
+  return { speaking, speechError, speakTranslation, stopSpeaking };
 }

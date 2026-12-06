@@ -25,6 +25,16 @@ export const INPUT_LANGUAGE_NAMES = {
   he: "Hebrew",
 };
 
+export const RTL_LANGUAGE_CODES = new Set(["ar", "he"]);
+
+export const PORTAL_LANGUAGE_OPTIONS = {
+  en: "English",
+  hi: "हिन्दी",
+  fr: "Français",
+  es: "Español",
+  ar: "العربية",
+};
+
 export const PORTAL_TEXT = {
   en: {
     home: "Home",

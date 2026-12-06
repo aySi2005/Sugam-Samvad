@@ -1,14 +1,12 @@
 @import "tailwindcss";
 
 :root {
-  font-family:
-    Inter,
-    "Segoe UI",
-    Arial,
-    sans-serif;
+  --portal-font: "Google Sans Flex", "Noto Sans", "Noto Sans Devanagari", "Noto Sans Arabic",
+    "Noto Sans Hebrew", "Segoe UI", Arial, sans-serif;
+  font-family: var(--portal-font);
 
-  color: #102f56;
-  background: #f6f9fd;
+  color: #27231e;
+  background: #fffefa;
 
   font-synthesis: none;
   text-rendering: optimizeLegibility;
@@ -27,7 +25,7 @@ body {
   margin: 0;
   min-width: 320px;
   min-height: 100vh;
-  background: #f6f9fd;
+  background: #fffefa;
 }
 
 button,
@@ -39,6 +37,6 @@ input {
 button:focus-visible,
 select:focus-visible,
 input:focus-visible {
-  outline: 2px solid #1765b5;
+  outline: 2px solid #ae653f;
   outline-offset: 2px;
 }
